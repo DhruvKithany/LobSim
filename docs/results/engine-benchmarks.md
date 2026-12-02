@@ -15,3 +15,9 @@
 
 - **Zero Heap Allocations on Hot Path:** Proven via `tests/zero_alloc.rs` (`ALLOC_COUNT == 0` over 5,000 orders/cancels).
 - **Why `ReferenceBook` is close at 200-level depth:** On a tight 50-tick spread with 200 resting orders, the `BTreeMap` fits inside L1/L2 cache (~16 KB); `OrderBook`'s advantage is deterministic zero-allocation worst-case tail latency (`p99 = 200 ns`, `p99.9 = 300 ns`) and zero allocator jitter.
+
+## WebAssembly (WASM) Benchmark (M5)
+
+- **Target:** `wasm32-unknown-unknown` (`--release`), `98.4 KB` binary (`lobsim_wasm.wasm`)
+- **Runtime:** Node.js v24.19.0
+- **Result:** `1,000` simulation steps in `3.22 ms` (**310,540 steps/s**), deterministic mid `10001`, hash `0x6473aaa4ec588e59`

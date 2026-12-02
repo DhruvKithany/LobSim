@@ -284,7 +284,7 @@ fn stationary_bootstrap_ci(returns: &[f64], seed: u64, n_boot: usize) -> (f64, f
         let (sh, _) = compute_sharpe_sortino(&sample);
         sharpes.push(sh);
     }
-    sharpes.sort_by(|a, b| a.total_cmp(b));
+    sharpes.sort_by(f64::total_cmp);
     let lo = sharpes[(n_boot as f64 * 0.025) as usize];
     let hi = sharpes[((n_boot as f64 * 0.975) as usize).min(n_boot - 1)];
     (lo, hi)

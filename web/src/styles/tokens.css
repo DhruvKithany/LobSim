@@ -1,0 +1,36 @@
+:root,
+[data-theme='dark'] {
+  --bg-0: #0b0d10;
+  --bg-1: #101318;
+  --bg-2: #161a20;
+  --line: #232830;
+  --line-strong: #323944;
+  --text-0: #d5d9df;
+  --text-1: #9099a6;
+  --text-2: #5f6874;
+  --accent: #d89a2b;
+  --up: #26a269;
+  --down: #d64545;
+  --warn: #c9a227;
+  --up-tint: rgba(38, 162, 105, 0.14);
+  --down-tint: rgba(214, 69, 69, 0.14);
+  --font-mono: 'IBM Plex Mono', monospace;
+  --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+[data-theme='light'] {
+  --bg-0: #eef1f5;
+  --bg-1: #f7f9fc;
+  --bg-2: #e4e8ef;
+  --line: #cfd5df;
+  --line-strong: #b4bcc9;
+  --text-0: #13171d;
+  --text-1: #485260;
+  --text-2: #768190;
+  --accent: #b37812;
+  --up: #157a4c;
+  --down: #b82d2d;
+  --warn: #94720d;
+  --up-tint: rgba(21, 122, 76, 0.12);
+  --down-tint: rgba(184, 45, 45, 0.12);
+}
