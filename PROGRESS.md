@@ -10,3 +10,12 @@
 - **2026-12-01 21:01:** **M5 Complete.** Built `crates/wasm` (`98.4 KB`, `310,540 steps/s` in Node v24.19.0) + `web/` React/TS/Vite fintech terminal (`87.54 KB` gzip JS, 3 Vitest tests passing, zero CSS/hex violations).
 - **2026-12-01 21:03:** **M6 Complete.** Implemented `crates/api` (`std::net::TcpListener` + worker thread, auth, bounds, rate limit, TCP integration test), `infra/` (`Dockerfile`, `docker-compose.yml`, validate-only `main.tf`), and `docs/deploy.md`.
 - **2026-12-01 21:04:** **M7 Complete.** Configured `.github/workflows/ci.yml` with Rust fmt/clippy/test, WASM build, CLI report generation, `web` Vitest + Vite build, `terraform validate`, and GitHub Pages `actions/deploy-pages@v4`.
+- **2026-12-01 21:05:** **M8 Complete.** Added `docs/how-i-know-its-correct.md`, `docs/notes/M8-explained.md`, and final `README.md`. All Rust + Web checks green.
+
+## MANUAL STEPS FOR ME
+1. Create a public GitHub repository (e.g. `DhruvKithany/LobSim`) and push `main`:
+   ```bash
+   git remote add origin https://github.com/DhruvKithany/LobSim.git
+   git push -u origin main
+   ```
+2. In GitHub Repository **Settings → Pages**, set **Source** to **GitHub Actions** so `.github/workflows/ci.yml` publishes `web/dist/` automatically on push to `main`.
