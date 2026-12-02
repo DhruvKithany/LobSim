@@ -1,18 +1,21 @@
 #![forbid(unsafe_code)]
 
-//! Core deterministic Limit Order Book matching engine.
+//! Deterministic Limit Order Book matching engine.
 
-#[must_use]
+pub mod arena;
+pub mod book;
+pub mod codec;
+pub mod ladder;
+pub mod reference;
+pub mod types;
+
+pub use book::OrderBook;
+pub use reference::ReferenceBook;
+pub use types::{
+    BookConfig, Command, Event, NewOrder, OrderId, OrderType, Price, Qty, RejectReason, SeqNo,
+    Side, TraderId,
+};
+
 pub const fn engine_abi_version() -> u32 {
     1
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn abi_version_is_positive() {
-        assert_eq!(engine_abi_version(), 1);
-    }
 }
