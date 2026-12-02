@@ -8,3 +8,4 @@
 - **2026-12-01 20:55:** **M3-M4 Complete.** Implemented `flow` (Poisson/Lognormal/Pareto + LOBSTER parser) and `backtest` (SIM/REPLAY, Avellaneda-Stoikov MM, OFI momentum, TWAP, stationary bootstrap CIs, walk-forward, fee×latency sensitivity). Generated real JSON+MD reports in `docs/results/reports/`.
 - **2026-12-01 20:55:** Starting **M5 (WASM + Fintech Terminal Web Dashboard)**.
 - **2026-12-01 21:01:** **M5 Complete.** Built `crates/wasm` (`98.4 KB`, `310,540 steps/s` in Node v24.19.0) + `web/` React/TS/Vite fintech terminal (`87.54 KB` gzip JS, 3 Vitest tests passing, zero CSS/hex violations).
+- **2026-12-01 21:03:** **M6 Complete.** Implemented `crates/api` (`std::net::TcpListener` + worker thread, auth, bounds, rate limit, TCP integration test), `infra/` (`Dockerfile`, `docker-compose.yml`, validate-only `main.tf`), and `docs/deploy.md`.
