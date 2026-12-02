@@ -102,7 +102,8 @@ export function App() {
         setWorkerErr(e.data.message);
       }
     };
-    const initMsg: WorkerRequest = { type: 'init', seed, stratId, paramA, paramB };
+    const wasmUrl = new URL('lobsim_wasm.wasm', window.location.href).href;
+    const initMsg: WorkerRequest = { type: 'init', seed, stratId, paramA, paramB, wasmUrl };
     w.postMessage(initMsg);
     return () => w.terminate();
   }, []);
@@ -153,7 +154,8 @@ export function App() {
 
   const sendInit = () => {
     setRunning(false);
-    workerRef.current?.postMessage({ type: 'init', seed, stratId, paramA, paramB } satisfies WorkerRequest);
+    const wasmUrl = new URL('lobsim_wasm.wasm', window.location.href).href;
+    workerRef.current?.postMessage({ type: 'init', seed, stratId, paramA, paramB, wasmUrl } satisfies WorkerRequest);
   };
 
   const stepOnce = () => {

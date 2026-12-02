@@ -67,7 +67,7 @@ export const BacktestReportSchema = z.object({
 export type BacktestReport = z.infer<typeof BacktestReportSchema>;
 
 export type WorkerRequest =
-  | { type: 'init'; seed: number; stratId: number; paramA: number; paramB: number }
+  | { type: 'init'; seed: number; stratId: number; paramA: number; paramB: number; wasmUrl?: string }
   | { type: 'step'; nSteps: number }
   | { type: 'submit'; side: 0 | 1; orderType: number; price: number; qty: number };
 

@@ -19,9 +19,13 @@ function readJson(len: number): unknown {
   return JSON.parse(decoder.decode(buf));
 }
 
-async function ensureWasm(): Promise<WasmExports> {
+async function ensureWasm(wasmUrl?: string): Promise<WasmExports> {
   if (exportsRef) return exportsRef;
-  const resp = await fetch('./lobsim_wasm.wasm');
+  const url = wasmUrl ?? new URL('/lobsim_wasm.wasm', self.location.origin).href;
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch WASM (${resp.status}) from ${url}`);
+  }
   const bytes = await resp.arrayBuffer();
   const { instance } = await WebAssembly.instantiate(bytes);
   exportsRef = instance.exports as unknown as WasmExports;
@@ -30,8 +34,8 @@ async function ensureWasm(): Promise<WasmExports> {
 
 self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
   try {
-    const wasm = await ensureWasm();
     const msg = e.data;
+    const wasm = await ensureWasm(msg.type === 'init' ? msg.wasmUrl : undefined);
     const t0 = performance.now();
     let len = 0;
 
