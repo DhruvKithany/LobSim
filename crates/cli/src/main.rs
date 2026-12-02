@@ -238,6 +238,37 @@ fn main() {
                 book.state_hash()
             );
         }
+        "report" => {
+            let strat = args.get(2).map_or("mm", String::as_str);
+            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(42);
+            let out_dir = args.get(4).map_or("docs/results/reports", String::as_str);
+            fs::create_dir_all(out_dir).expect("create out_dir");
+            let rep = backtest::run_builtin_report(strat, seed, 4_000);
+            let json_path = format!("{out_dir}/{}_{}.json", rep.strategy, seed);
+            let md_path = format!("{out_dir}/{}_{}.md", rep.strategy, seed);
+            fs::write(&json_path, rep.to_json()).expect("write json");
+            fs::write(&md_path, rep.to_markdown()).expect("write md");
+            println!(
+                "Generated {} & {} (PnL={:.2}, Sharpe={:.3}, CI=[{:.3}, {:.3}])",
+                json_path,
+                md_path,
+                rep.total_pnl,
+                rep.sharpe,
+                rep.sharpe_ci_low,
+                rep.sharpe_ci_high
+            );
+        }
+        "flow-compare" => {
+            let syn = flow::generate_synthetic_flow(flow::FlowConfig::default(), 2_000, 42);
+            let syn_st = flow::analyze_flow(&syn);
+            println!(
+                "Synthetic (N={}): mean_spread={:.2} ticks, mean_size={:.2} lots, acf1={:.3}",
+                syn_st.total_cmds,
+                syn_st.mean_spread_ticks,
+                syn_st.mean_size_lots,
+                syn_st.signed_flow_autocorr_lag1
+            );
+        }
         other => {
             eprintln!("Unknown command: {other}");
             std::process::exit(1);

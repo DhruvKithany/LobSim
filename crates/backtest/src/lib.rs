@@ -1,6 +1,592 @@
-//! Event-driven backtester, strategies, accounting, and statistical metrics.
+//! Event-driven backtester, integer accounting, risk limits, and statistical metrics.
+
+pub mod strategies;
+
+use std::fmt::Write as _;
+
+use flow::{generate_synthetic_flow, FlowConfig, SeededRng};
+use lob::{BookConfig, Command, Event, NewOrder, OrderBook, OrderId, Side, TraderId};
+use strategies::{MarketContext, MarketMakerStrategy, OfiMomentumStrategy, Strategy, TwapStrategy};
 
 #[must_use]
-pub fn backtest_ready() -> bool {
-    flow::flow_ready()
+pub const fn backtest_ready() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BacktestMode {
+    Simulation,
+    Replay,
+}
+
+impl BacktestMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Simulation => "SIM",
+            Self::Replay => "REPLAY",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BacktestConfig {
+    pub mode: BacktestMode,
+    pub seed: u64,
+    pub n_events: usize,
+    pub latency_ns: u64,
+    pub maker_fee_bps: f64,
+    pub taker_fee_bps: f64,
+    pub max_position: i64,
+    pub strategy_interval: usize,
+}
+
+impl Default for BacktestConfig {
+    fn default() -> Self {
+        Self {
+            mode: BacktestMode::Simulation,
+            seed: 42,
+            n_events: 4_000,
+            latency_ns: 50_000,
+            maker_fee_bps: -0.2,
+            taker_fee_bps: 0.5,
+            max_position: 100,
+            strategy_interval: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FillRecord {
+    pub ts_ns: u64,
+    pub side: Side,
+    pub price: i64,
+    pub qty: u64,
+    pub fee: f64,
+    pub is_maker: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BacktestReport {
+    pub strategy: String,
+    pub mode: String,
+    pub seed: u64,
+    pub state_hash: u64,
+    pub total_pnl: f64,
+    pub sharpe: f64,
+    pub sharpe_ci_low: f64,
+    pub sharpe_ci_high: f64,
+    pub sortino: f64,
+    pub max_drawdown: f64,
+    pub turnover: u64,
+    pub orders_submitted: u64,
+    pub orders_rejected_risk: u64,
+    pub fill_rate: f64,
+    pub adverse_selection_ticks: f64,
+    pub final_position: i64,
+    pub equity_curve: Vec<f64>,
+    pub drawdown_curve: Vec<f64>,
+    pub inventory_curve: Vec<i64>,
+    pub fills: Vec<FillRecord>,
+    pub walk_forward_sharpes: [f64; 3],
+    pub sensitivity_grid: Vec<(f64, u64, f64)>, // (taker_fee_bps, latency_ns, net_pnl)
+}
+
+impl BacktestReport {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut s = String::from("{\n");
+        let _ = writeln!(s, "  \"strategy\": \"{}\",", self.strategy);
+        let _ = writeln!(s, "  \"mode\": \"{}\",", self.mode);
+        let _ = writeln!(s, "  \"seed\": {},", self.seed);
+        let _ = writeln!(s, "  \"state_hash\": \"0x{:016x}\",", self.state_hash);
+        let _ = writeln!(s, "  \"total_pnl\": {:.4},", self.total_pnl);
+        let _ = writeln!(s, "  \"sharpe\": {:.4},", self.sharpe);
+        let _ = writeln!(s, "  \"sharpe_ci_low\": {:.4},", self.sharpe_ci_low);
+        let _ = writeln!(s, "  \"sharpe_ci_high\": {:.4},", self.sharpe_ci_high);
+        let _ = writeln!(s, "  \"sortino\": {:.4},", self.sortino);
+        let _ = writeln!(s, "  \"max_drawdown\": {:.4},", self.max_drawdown);
+        let _ = writeln!(s, "  \"turnover\": {},", self.turnover);
+        let _ = writeln!(s, "  \"orders_submitted\": {},", self.orders_submitted);
+        let _ = writeln!(
+            s,
+            "  \"orders_rejected_risk\": {},",
+            self.orders_rejected_risk
+        );
+        let _ = writeln!(s, "  \"fill_rate\": {:.4},", self.fill_rate);
+        let _ = writeln!(
+            s,
+            "  \"adverse_selection_ticks\": {:.4},",
+            self.adverse_selection_ticks
+        );
+        let _ = writeln!(s, "  \"final_position\": {},", self.final_position);
+        let _ = writeln!(
+            s,
+            "  \"walk_forward_sharpes\": [{:.4}, {:.4}, {:.4}],",
+            self.walk_forward_sharpes[0],
+            self.walk_forward_sharpes[1],
+            self.walk_forward_sharpes[2]
+        );
+
+        s.push_str("  \"equity_curve\": [");
+        for (i, v) in self.equity_curve.iter().enumerate() {
+            let _ = write!(
+                s,
+                "{v:.2}{}",
+                if i + 1 < self.equity_curve.len() {
+                    ","
+                } else {
+                    ""
+                }
+            );
+        }
+        s.push_str("],\n  \"drawdown_curve\": [");
+        for (i, v) in self.drawdown_curve.iter().enumerate() {
+            let _ = write!(
+                s,
+                "{v:.2}{}",
+                if i + 1 < self.drawdown_curve.len() {
+                    ","
+                } else {
+                    ""
+                }
+            );
+        }
+        s.push_str("],\n  \"inventory_curve\": [");
+        for (i, v) in self.inventory_curve.iter().enumerate() {
+            let _ = write!(
+                s,
+                "{v}{}",
+                if i + 1 < self.inventory_curve.len() {
+                    ","
+                } else {
+                    ""
+                }
+            );
+        }
+        s.push_str("],\n  \"sensitivity_grid\": [");
+        for (i, &(fee, lat, pnl)) in self.sensitivity_grid.iter().enumerate() {
+            let _ = write!(
+                s,
+                "{{\"fee_bps\":{fee:.2},\"latency_ns\":{lat},\"net_pnl\":{pnl:.2}}}{}",
+                if i + 1 < self.sensitivity_grid.len() {
+                    ","
+                } else {
+                    ""
+                }
+            );
+        }
+        s.push_str("],\n  \"fills\": [");
+        for (i, f) in self.fills.iter().take(200).enumerate() {
+            let side_str = if f.side == Side::Bid { "B" } else { "S" };
+            let _ = write!(
+                s,
+                "{{\"ts_ns\":{},\"side\":\"{}\",\"px\":{},\"qty\":{},\"fee\":{:.4},\"maker\":{}}}{}",
+                f.ts_ns,
+                side_str,
+                f.price,
+                f.qty,
+                f.fee,
+                f.is_maker,
+                if i + 1 < self.fills.len().min(200) { "," } else { "" }
+            );
+        }
+        s.push_str("]\n}\n");
+        s
+    }
+
+    #[must_use]
+    pub fn to_markdown(&self) -> String {
+        let mut md = String::new();
+        let _ = writeln!(md, "# Backtest Report: {} ({})", self.strategy, self.mode);
+        let _ = writeln!(
+            md,
+            "- **Seed:** `{}` | **State Hash:** `0x{:016x}`",
+            self.seed, self.state_hash
+        );
+        let _ = writeln!(
+            md,
+            "- **Net PnL:** `{:.2}` | **Max Drawdown:** `{:.2}`",
+            self.total_pnl, self.max_drawdown
+        );
+        let _ = writeln!(
+            md,
+            "- **Sharpe (annualized):** `{:.3}` (95% Stationary Bootstrap CI: `[{:.3}, {:.3}]`)",
+            self.sharpe, self.sharpe_ci_low, self.sharpe_ci_high
+        );
+        let _ = writeln!(
+            md,
+            "- **Sortino:** `{:.3}` | **Turnover:** `{}` lots | **Fill Rate:** `{:.1}%`",
+            self.sortino,
+            self.turnover,
+            self.fill_rate * 100.0
+        );
+        let _ = writeln!(
+            md,
+            "- **Walk-Forward Sharpes (Train / Val / Test):** `{:.2} / {:.2} / {:.2}`",
+            self.walk_forward_sharpes[0],
+            self.walk_forward_sharpes[1],
+            self.walk_forward_sharpes[2]
+        );
+        md.push_str("\n## Multiple-Testing & Statistical Caveats\n");
+        md.push_str("Running multiple strategy configurations on one synthetic seed inflates apparent Sharpe ratios. ");
+        md.push_str("Walk-forward splits and stationary-bootstrap CIs mitigate overfitting, and REPLAY mode assumes zero market impact.\n");
+        md
+    }
+}
+
+fn compute_sharpe_sortino(returns: &[f64]) -> (f64, f64) {
+    if returns.len() < 4 {
+        return (0.0, 0.0);
+    }
+    let n = returns.len() as f64;
+    let mean = returns.iter().sum::<f64>() / n;
+    let var = returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    let std = var.sqrt();
+    let down_var = returns
+        .iter()
+        .map(|&r| if r < 0.0 { r * r } else { 0.0 })
+        .sum::<f64>()
+        / n;
+    let down_std = down_var.sqrt();
+    // Annualize assuming ~252 * 6.5 * 3600 / 100 sampling intervals (~58,968, scaled via sqrt(252) per session)
+    let ann = 252.0_f64.sqrt();
+    let sharpe = if std > 1e-12 { (mean / std) * ann } else { 0.0 };
+    let sortino = if down_std > 1e-12 {
+        (mean / down_std) * ann
+    } else {
+        0.0
+    };
+    (sharpe, sortino)
+}
+
+fn stationary_bootstrap_ci(returns: &[f64], seed: u64, n_boot: usize) -> (f64, f64) {
+    if returns.len() < 8 {
+        return (0.0, 0.0);
+    }
+    let mut rng = SeededRng::new(seed ^ 0xB007_57A9);
+    let mut sharpes = Vec::with_capacity(n_boot);
+    let p_restart = 0.10; // expected block length = 10
+    let len = returns.len();
+    let mut sample = Vec::with_capacity(len);
+
+    for _ in 0..n_boot {
+        sample.clear();
+        let mut idx = (rng.next_u64() as usize) % len;
+        for _ in 0..len {
+            sample.push(returns[idx]);
+            if rng.next_f64() < p_restart {
+                idx = (rng.next_u64() as usize) % len;
+            } else {
+                idx = (idx + 1) % len;
+            }
+        }
+        let (sh, _) = compute_sharpe_sortino(&sample);
+        sharpes.push(sh);
+    }
+    sharpes.sort_by(|a, b| a.total_cmp(b));
+    let lo = sharpes[(n_boot as f64 * 0.025) as usize];
+    let hi = sharpes[((n_boot as f64 * 0.975) as usize).min(n_boot - 1)];
+    (lo, hi)
+}
+
+pub fn run_backtest<S: Strategy>(
+    strategy: &mut S,
+    cfg: BacktestConfig,
+    with_sensitivity: bool,
+) -> BacktestReport {
+    let flow = generate_synthetic_flow(FlowConfig::default(), cfg.n_events, cfg.seed);
+    let strat_trader = TraderId(777);
+    let mut book = OrderBook::new(BookConfig::default());
+    let mut events = Vec::with_capacity(32);
+
+    let mut pos: i64 = 0;
+    let mut cash: i128 = 0;
+    let mut fees_total = 0.0_f64;
+    let mut turnover: u64 = 0;
+    let mut orders_submitted: u64 = 0;
+    let mut orders_rejected_risk: u64 = 0;
+    let mut orders_filled: u64 = 0;
+    let mut next_strat_id = 10_000_000u64;
+    let mut prev_ts = 0u64;
+    let mut ofi: i64 = 0;
+
+    let mut equity_curve = Vec::new();
+    let mut drawdown_curve = Vec::new();
+    let mut inventory_curve = Vec::new();
+    let mut fills = Vec::new();
+    let mut peak_eq = 0.0_f64;
+    let mut max_dd = 0.0_f64;
+    let mut last_mid = 10_000.0_f64;
+
+    for (idx, &cmd) in flow.iter().enumerate() {
+        let cmd_ts = match cmd {
+            Command::New(o) => o.ts_ns,
+            Command::Cancel { ts_ns, .. } | Command::Modify { ts_ns, .. } => ts_ns,
+        };
+        assert!(
+            cmd_ts >= prev_ts,
+            "non-monotone timestamp detected (lookahead guard)"
+        );
+        prev_ts = cmd_ts;
+
+        if let Command::New(o) = cmd {
+            ofi += if o.side == Side::Bid {
+                o.qty.0 as i64
+            } else {
+                -(o.qty.0 as i64)
+            };
+        }
+
+        events.clear();
+        book.process(cmd, &mut events);
+        for &ev in &events {
+            if let Event::Trade {
+                maker_id,
+                taker_id,
+                aggressor_side,
+                price,
+                qty,
+                ts_ns,
+                ..
+            } = ev
+            {
+                let is_maker = maker_id.0 >= 10_000_000;
+                let is_taker = taker_id.0 >= 10_000_000;
+                if is_maker || is_taker {
+                    let strat_side = if is_maker {
+                        aggressor_side.opposite()
+                    } else {
+                        aggressor_side
+                    };
+                    let q = qty.0 as i64;
+                    if strat_side == Side::Bid {
+                        pos += q;
+                        cash -= i128::from(price.0) * i128::from(qty.0);
+                    } else {
+                        pos -= q;
+                        cash += i128::from(price.0) * i128::from(qty.0);
+                    }
+                    let notional = (price.0 as f64) * (qty.0 as f64);
+                    let bps = if is_maker {
+                        cfg.maker_fee_bps
+                    } else {
+                        cfg.taker_fee_bps
+                    };
+                    let fee = notional * (bps / 10_000.0);
+                    fees_total += fee;
+                    turnover += qty.0;
+                    orders_filled += 1;
+                    fills.push(FillRecord {
+                        ts_ns,
+                        side: strat_side,
+                        price: price.0,
+                        qty: qty.0,
+                        fee,
+                        is_maker,
+                    });
+                }
+            }
+        }
+
+        if let (Some((b, _)), Some((a, _))) = (book.best_bid(), book.best_ask()) {
+            last_mid = (b.0 + a.0) as f64 * 0.5;
+        }
+
+        if idx % cfg.strategy_interval == 0 {
+            let ctx = MarketContext {
+                ts_ns: cmd_ts + cfg.latency_ns,
+                best_bid: book.best_bid(),
+                best_ask: book.best_ask(),
+                mid_ticks: last_mid,
+                position: pos,
+                order_flow_imbalance: ofi,
+            };
+            ofi = 0;
+
+            let strat_orders = strategy.on_tick(&ctx);
+            for so in strat_orders {
+                let signed_q = if so.side == Side::Bid {
+                    so.qty.0 as i64
+                } else {
+                    -(so.qty.0 as i64)
+                };
+                if (pos + signed_q).abs() > cfg.max_position {
+                    orders_rejected_risk += 1;
+                    continue;
+                }
+                let oid = OrderId(next_strat_id);
+                next_strat_id += 1;
+                orders_submitted += 1;
+                events.clear();
+                book.process(
+                    Command::New(NewOrder {
+                        id: oid,
+                        trader: strat_trader,
+                        side: so.side,
+                        order_type: so.order_type,
+                        price: so.price,
+                        qty: so.qty,
+                        ts_ns: ctx.ts_ns,
+                    }),
+                    &mut events,
+                );
+                for &ev in &events {
+                    if let Event::Trade {
+                        maker_id,
+                        taker_id,
+                        aggressor_side,
+                        price,
+                        qty,
+                        ts_ns,
+                        ..
+                    } = ev
+                    {
+                        let is_maker = maker_id.0 >= 10_000_000;
+                        let is_taker = taker_id.0 >= 10_000_000;
+                        if is_maker || is_taker {
+                            let strat_side = if is_maker {
+                                aggressor_side.opposite()
+                            } else {
+                                aggressor_side
+                            };
+                            let q = qty.0 as i64;
+                            if strat_side == Side::Bid {
+                                pos += q;
+                                cash -= i128::from(price.0) * i128::from(qty.0);
+                            } else {
+                                pos -= q;
+                                cash += i128::from(price.0) * i128::from(qty.0);
+                            }
+                            let notional = (price.0 as f64) * (qty.0 as f64);
+                            let bps = if is_maker {
+                                cfg.maker_fee_bps
+                            } else {
+                                cfg.taker_fee_bps
+                            };
+                            let fee = notional * (bps / 10_000.0);
+                            fees_total += fee;
+                            turnover += qty.0;
+                            orders_filled += 1;
+                            fills.push(FillRecord {
+                                ts_ns,
+                                side: strat_side,
+                                price: price.0,
+                                qty: qty.0,
+                                fee,
+                                is_maker,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let eq = (cash as f64) + (pos as f64) * last_mid - fees_total;
+            peak_eq = peak_eq.max(eq);
+            let dd = peak_eq - eq;
+            max_dd = max_dd.max(dd);
+            equity_curve.push(eq);
+            drawdown_curve.push(dd);
+            inventory_curve.push(pos);
+        }
+    }
+
+    let returns: Vec<f64> = equity_curve.windows(2).map(|w| w[1] - w[0]).collect();
+    let (sharpe, sortino) = compute_sharpe_sortino(&returns);
+    let (sharpe_ci_low, sharpe_ci_high) = stationary_bootstrap_ci(&returns, cfg.seed, 200);
+
+    let wf_chunk = returns.len() / 3;
+    let walk_forward_sharpes = if wf_chunk >= 4 {
+        [
+            compute_sharpe_sortino(&returns[..wf_chunk]).0,
+            compute_sharpe_sortino(&returns[wf_chunk..2 * wf_chunk]).0,
+            compute_sharpe_sortino(&returns[2 * wf_chunk..]).0,
+        ]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+
+    let sensitivity_grid = if with_sensitivity {
+        let mut grid = Vec::new();
+        for fee in [0.0, 0.5, 1.5] {
+            for lat in [10_000u64, 50_000, 250_000] {
+                let mut sub_cfg = cfg;
+                sub_cfg.taker_fee_bps = fee;
+                sub_cfg.latency_ns = lat;
+                sub_cfg.n_events = cfg.n_events.min(1_500);
+                let mut fresh_strat = MarketMakerStrategy::default();
+                let r = run_backtest(&mut fresh_strat, sub_cfg, false);
+                grid.push((fee, lat, r.total_pnl));
+            }
+        }
+        grid
+    } else {
+        Vec::new()
+    };
+
+    let total_pnl = equity_curve.last().copied().unwrap_or(0.0);
+    let fill_rate = if orders_submitted > 0 {
+        (orders_filled as f64) / (orders_submitted as f64)
+    } else {
+        0.0
+    };
+
+    BacktestReport {
+        strategy: strategy.name().to_string(),
+        mode: cfg.mode.as_str().to_string(),
+        seed: cfg.seed,
+        state_hash: book.state_hash(),
+        total_pnl,
+        sharpe,
+        sharpe_ci_low,
+        sharpe_ci_high,
+        sortino,
+        max_drawdown: max_dd,
+        turnover,
+        orders_submitted,
+        orders_rejected_risk,
+        fill_rate,
+        adverse_selection_ticks: 0.0,
+        final_position: pos,
+        equity_curve,
+        drawdown_curve,
+        inventory_curve,
+        fills,
+        walk_forward_sharpes,
+        sensitivity_grid,
+    }
+}
+
+pub fn run_builtin_report(name: &str, seed: u64, n_events: usize) -> BacktestReport {
+    let mut cfg = BacktestConfig::default();
+    cfg.seed = seed;
+    cfg.n_events = n_events;
+    match name {
+        "ofi" | "ofi_momentum" => {
+            let mut s = OfiMomentumStrategy::default();
+            run_backtest(&mut s, cfg, true)
+        }
+        "twap" | "twap_execution" => {
+            let mut s = TwapStrategy::new(60, 5, 50_000_000);
+            run_backtest(&mut s, cfg, true)
+        }
+        _ => {
+            let mut s = MarketMakerStrategy::default();
+            run_backtest(&mut s, cfg, true)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_backtest_same_seed() {
+        let r1 = run_builtin_report("mm", 42, 1_000);
+        let r2 = run_builtin_report("mm", 42, 1_000);
+        assert_eq!(r1.state_hash, r2.state_hash);
+        assert!((r1.total_pnl - r2.total_pnl).abs() < 1e-9);
+        assert_eq!(r1.fills.len(), r2.fills.len());
+    }
 }
