@@ -6,6 +6,15 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -22,4 +31,65 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - run: cargo check -p lobsim-wasm --target wasm32-unknown-unknown
+      - run: cargo build --release -p lobsim-wasm --target wasm32-unknown-unknown
+      - run: |
+          mkdir -p web/public/reports
+          cp target/wasm32-unknown-unknown/release/lobsim_wasm.wasm web/public/lobsim_wasm.wasm
+          cargo run --release -p lobsim-cli -- report mm 42 web/public/reports
+          cargo run --release -p lobsim-cli -- report ofi 42 web/public/reports
+          cargo run --release -p lobsim-cli -- report twap 42 web/public/reports
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-and-reports
+          path: |
+            web/public/lobsim_wasm.wasm
+            web/public/reports/*.json
+
+  web-build:
+    needs: rust-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasm-and-reports
+          path: web/public
+      - run: |
+          cd web
+          npm ci
+          npm run test
+          npm run build
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        with:
+          path: web/dist
+
+  terraform-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive infra/
+      - run: |
+          cd infra
+          terraform init -backend=false
+          terraform validate
+
+  deploy-pages:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [rust-check, web-build, terraform-validate]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

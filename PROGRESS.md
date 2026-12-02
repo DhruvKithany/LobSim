@@ -9,3 +9,4 @@
 - **2026-12-01 20:55:** Starting **M5 (WASM + Fintech Terminal Web Dashboard)**.
 - **2026-12-01 21:01:** **M5 Complete.** Built `crates/wasm` (`98.4 KB`, `310,540 steps/s` in Node v24.19.0) + `web/` React/TS/Vite fintech terminal (`87.54 KB` gzip JS, 3 Vitest tests passing, zero CSS/hex violations).
 - **2026-12-01 21:03:** **M6 Complete.** Implemented `crates/api` (`std::net::TcpListener` + worker thread, auth, bounds, rate limit, TCP integration test), `infra/` (`Dockerfile`, `docker-compose.yml`, validate-only `main.tf`), and `docs/deploy.md`.
+- **2026-12-01 21:04:** **M7 Complete.** Configured `.github/workflows/ci.yml` with Rust fmt/clippy/test, WASM build, CLI report generation, `web` Vitest + Vite build, `terraform validate`, and GitHub Pages `actions/deploy-pages@v4`.
