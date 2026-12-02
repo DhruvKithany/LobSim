@@ -510,10 +510,12 @@ pub fn run_backtest<S: Strategy>(
         let mut grid = Vec::new();
         for fee in [0.0, 0.5, 1.5] {
             for lat in [10_000u64, 50_000, 250_000] {
-                let mut sub_cfg = cfg;
-                sub_cfg.taker_fee_bps = fee;
-                sub_cfg.latency_ns = lat;
-                sub_cfg.n_events = cfg.n_events.min(1_500);
+                let sub_cfg = BacktestConfig {
+                    taker_fee_bps: fee,
+                    latency_ns: lat,
+                    n_events: cfg.n_events.min(1_500),
+                    ..cfg
+                };
                 let mut fresh_strat = MarketMakerStrategy::default();
                 let r = run_backtest(&mut fresh_strat, sub_cfg, false);
                 grid.push((fee, lat, r.total_pnl));
@@ -558,9 +560,11 @@ pub fn run_backtest<S: Strategy>(
 }
 
 pub fn run_builtin_report(name: &str, seed: u64, n_events: usize) -> BacktestReport {
-    let mut cfg = BacktestConfig::default();
-    cfg.seed = seed;
-    cfg.n_events = n_events;
+    let cfg = BacktestConfig {
+        seed,
+        n_events,
+        ..BacktestConfig::default()
+    };
     match name {
         "ofi" | "ofi_momentum" => {
             let mut s = OfiMomentumStrategy::default();
