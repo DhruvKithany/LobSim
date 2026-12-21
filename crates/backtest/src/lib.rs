@@ -2,11 +2,14 @@
 
 pub mod strategies;
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use flow::{generate_synthetic_flow, FlowConfig, SeededRng};
 use lob::{BookConfig, Command, Event, NewOrder, OrderBook, OrderId, Side, TraderId};
-use strategies::{MarketContext, MarketMakerStrategy, OfiMomentumStrategy, Strategy, TwapStrategy};
+use strategies::{
+    MarketContext, MarketMakerStrategy, OfiMomentumStrategy, Strategy, StrategyOrder, TwapStrategy,
+};
 
 #[must_use]
 pub const fn backtest_ready() -> bool {
@@ -47,7 +50,7 @@ impl Default for BacktestConfig {
             mode: BacktestMode::Simulation,
             seed: 42,
             n_events: 4_000,
-            latency_ns: 50_000,
+            latency_ns: 15_000_000,
             maker_fee_bps: -0.2,
             taker_fee_bps: 0.5,
             max_position: 100,
@@ -89,7 +92,8 @@ pub struct BacktestReport {
     pub inventory_curve: Vec<i64>,
     pub fills: Vec<FillRecord>,
     pub walk_forward_sharpes: [f64; 3],
-    pub sensitivity_grid: Vec<(f64, u64, f64)>, // (taker_fee_bps, latency_ns, net_pnl)
+    pub fee_sweep_kind: String,
+    pub sensitivity_grid: Vec<(f64, u64, f64)>, // (fee_bps, latency_ns, net_pnl)
 }
 
 impl BacktestReport {
@@ -164,7 +168,9 @@ impl BacktestReport {
                 }
             );
         }
-        s.push_str("],\n  \"sensitivity_grid\": [");
+        s.push_str("],\n");
+        let _ = writeln!(s, "  \"fee_sweep_kind\": \"{}\",", self.fee_sweep_kind);
+        s.push_str("  \"sensitivity_grid\": [");
         for (i, &(fee, lat, pnl)) in self.sensitivity_grid.iter().enumerate() {
             let _ = write!(
                 s,
@@ -290,13 +296,229 @@ fn stationary_bootstrap_ci(returns: &[f64], seed: u64, n_boot: usize) -> (f64, f
     (lo, hi)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn process_strat_events(
+    events: &[Event],
+    cfg: &BacktestConfig,
+    pos: &mut i64,
+    cash: &mut i128,
+    fees_total: &mut f64,
+    turnover: &mut u64,
+    filled_order_ids: &mut BTreeSet<OrderId>,
+    fills: &mut Vec<FillRecord>,
+    pending_markouts: &mut Vec<(usize, Side, i64, u64)>,
+    event_idx: usize,
+) {
+    for &ev in events {
+        if let Event::Trade {
+            maker_id,
+            taker_id,
+            aggressor_side,
+            price,
+            qty,
+            ts_ns,
+            ..
+        } = ev
+        {
+            let is_maker = maker_id.0 >= 10_000_000;
+            let is_taker = taker_id.0 >= 10_000_000;
+            if is_maker || is_taker {
+                let strat_oid = if is_maker { maker_id } else { taker_id };
+                let strat_side = if is_maker {
+                    aggressor_side.opposite()
+                } else {
+                    aggressor_side
+                };
+                let q = qty.0 as i64;
+                if strat_side == Side::Bid {
+                    *pos += q;
+                    *cash -= i128::from(price.0) * i128::from(qty.0);
+                } else {
+                    *pos -= q;
+                    *cash += i128::from(price.0) * i128::from(qty.0);
+                }
+                let notional = (price.0 as f64) * (qty.0 as f64);
+                let bps = if is_maker {
+                    cfg.maker_fee_bps
+                } else {
+                    cfg.taker_fee_bps
+                };
+                let fee = notional * (bps / 10_000.0);
+                *fees_total += fee;
+                *turnover += qty.0;
+                filled_order_ids.insert(strat_oid);
+                pending_markouts.push((event_idx + 15, strat_side, price.0, qty.0));
+                fills.push(FillRecord {
+                    ts_ns,
+                    side: strat_side,
+                    price: price.0,
+                    qty: qty.0,
+                    fee,
+                    is_maker,
+                });
+            }
+        }
+    }
+}
+
+fn open_qty_by_side(book: &OrderBook, tracked_ids: &mut Vec<OrderId>) -> (i64, i64) {
+    let mut open_bid = 0i64;
+    let mut open_ask = 0i64;
+    tracked_ids.retain(|&oid| {
+        if let Some((side, _, _, leaves, _)) = book.active_order_by_id(oid) {
+            if side == Side::Bid {
+                open_bid += leaves.0 as i64;
+            } else {
+                open_ask += leaves.0 as i64;
+            }
+            true
+        } else {
+            false
+        }
+    });
+    (open_bid, open_ask)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_strategy_order(
+    so: StrategyOrder,
+    arrive_ts: u64,
+    cfg: &BacktestConfig,
+    book: &mut OrderBook,
+    events: &mut Vec<Event>,
+    tracked_ids: &mut Vec<OrderId>,
+    next_strat_id: &mut u64,
+    orders_submitted: &mut u64,
+    orders_rejected_risk: &mut u64,
+    pos: &mut i64,
+    cash: &mut i128,
+    fees_total: &mut f64,
+    turnover: &mut u64,
+    filled_order_ids: &mut BTreeSet<OrderId>,
+    fills: &mut Vec<FillRecord>,
+    pending_markouts: &mut Vec<(usize, Side, i64, u64)>,
+    event_idx: usize,
+) {
+    let (open_bid, open_ask) = open_qty_by_side(book, tracked_ids);
+    let q = so.qty.0 as i64;
+    let breaches = match so.side {
+        Side::Bid => *pos + open_bid + q > cfg.max_position,
+        Side::Ask => *pos - open_ask - q < -cfg.max_position,
+    };
+    if breaches {
+        *orders_rejected_risk += 1;
+        return;
+    }
+
+    let oid = OrderId(*next_strat_id);
+    *next_strat_id += 1;
+    *orders_submitted += 1;
+    events.clear();
+    book.process(
+        Command::New(NewOrder {
+            id: oid,
+            trader: TraderId(777),
+            side: so.side,
+            order_type: so.order_type,
+            price: so.price,
+            qty: so.qty,
+            ts_ns: arrive_ts,
+        }),
+        events,
+    );
+    if book.contains_order(oid) {
+        tracked_ids.push(oid);
+    }
+    process_strat_events(
+        events,
+        cfg,
+        pos,
+        cash,
+        fees_total,
+        turnover,
+        filled_order_ids,
+        fills,
+        pending_markouts,
+        event_idx,
+    );
+}
+
 pub fn run_backtest<S: Strategy>(
     strategy: &mut S,
     cfg: BacktestConfig,
     with_sensitivity: bool,
 ) -> BacktestReport {
+    let fee_sweep_kind = if strategy.name() == "avellaneda_stoikov_mm" {
+        "maker"
+    } else {
+        "taker"
+    };
+    let mut report = run_backtest_core(strategy, cfg, fee_sweep_kind);
+    if with_sensitivity {
+        report.sensitivity_grid = match strategy.name() {
+            "ofi_momentum" => sweep_sensitivity(
+                OfiMomentumStrategy::default,
+                cfg,
+                "taker",
+                [0.0, 0.5, 1.5],
+                [1_000_000, 15_000_000, 60_000_000],
+            ),
+            "twap_execution" => sweep_sensitivity(
+                || TwapStrategy::new(60, 5, 50_000_000),
+                cfg,
+                "taker",
+                [0.0, 0.5, 1.5],
+                [1_000_000, 15_000_000, 60_000_000],
+            ),
+            _ => sweep_sensitivity(
+                MarketMakerStrategy::default,
+                cfg,
+                "maker",
+                [-0.5, -0.2, 0.3],
+                [1_000_000, 15_000_000, 60_000_000],
+            ),
+        };
+    }
+    report
+}
+
+pub fn sweep_sensitivity<S: Strategy, F: Fn() -> S>(
+    make_strategy: F,
+    cfg: BacktestConfig,
+    fee_kind: &str,
+    fees_bps: [f64; 3],
+    latencies_ns: [u64; 3],
+) -> Vec<(f64, u64, f64)> {
+    let mut grid = Vec::with_capacity(9);
+    for fee in fees_bps {
+        for lat in latencies_ns {
+            let sub_cfg = if fee_kind == "maker" {
+                BacktestConfig {
+                    maker_fee_bps: fee,
+                    latency_ns: lat,
+                    ..cfg
+                }
+            } else {
+                BacktestConfig {
+                    taker_fee_bps: fee,
+                    latency_ns: lat,
+                    ..cfg
+                }
+            };
+            let mut fresh_strat = make_strategy();
+            let r = run_backtest_core(&mut fresh_strat, sub_cfg, fee_kind);
+            grid.push((fee, lat, r.total_pnl));
+        }
+    }
+    grid
+}
+
+fn run_backtest_core<S: Strategy>(
+    strategy: &mut S,
+    cfg: BacktestConfig,
+    fee_sweep_kind: &str,
+) -> BacktestReport {
     let flow = generate_synthetic_flow(FlowConfig::default(), cfg.n_events, cfg.seed);
-    let strat_trader = TraderId(777);
     let mut book = OrderBook::new(BookConfig::default());
     let mut events = Vec::with_capacity(32);
 
@@ -306,7 +528,12 @@ pub fn run_backtest<S: Strategy>(
     let mut turnover: u64 = 0;
     let mut orders_submitted: u64 = 0;
     let mut orders_rejected_risk: u64 = 0;
-    let mut orders_filled: u64 = 0;
+    let mut filled_order_ids: BTreeSet<OrderId> = BTreeSet::new();
+    let mut tracked_ids: Vec<OrderId> = Vec::new();
+    let mut in_flight: Vec<(u64, StrategyOrder)> = Vec::new();
+    let mut pending_markouts: Vec<(usize, Side, i64, u64)> = Vec::new();
+    let mut markout_weighted_sum = 0.0_f64;
+    let mut markout_qty_sum = 0.0_f64;
     let mut next_strat_id = 10_000_000u64;
     let mut prev_ts = 0u64;
     let mut ofi: i64 = 0;
@@ -330,6 +557,48 @@ pub fn run_backtest<S: Strategy>(
         );
         prev_ts = cmd_ts;
 
+        // Flush strategy orders whose simulated wire latency elapsed on or before cmd_ts.
+        if !in_flight.is_empty() {
+            let mut ready = Vec::new();
+            let mut remaining = Vec::with_capacity(in_flight.len());
+            for item in in_flight.drain(..) {
+                if item.0 <= cmd_ts {
+                    ready.push(item);
+                } else {
+                    remaining.push(item);
+                }
+            }
+            in_flight = remaining;
+            for (arrive_ts, so) in ready {
+                submit_strategy_order(
+                    so,
+                    arrive_ts,
+                    &cfg,
+                    &mut book,
+                    &mut events,
+                    &mut tracked_ids,
+                    &mut next_strat_id,
+                    &mut orders_submitted,
+                    &mut orders_rejected_risk,
+                    &mut pos,
+                    &mut cash,
+                    &mut fees_total,
+                    &mut turnover,
+                    &mut filled_order_ids,
+                    &mut fills,
+                    &mut pending_markouts,
+                    idx,
+                );
+            }
+        }
+
+        // Skip stale cancels for synthetic flow orders that were already filled.
+        if let Command::Cancel { id, .. } = cmd {
+            if !book.contains_order(id) {
+                continue;
+            }
+        }
+
         if let Command::New(o) = cmd {
             ofi += if o.side == Side::Bid {
                 o.qty.0 as i64
@@ -340,62 +609,41 @@ pub fn run_backtest<S: Strategy>(
 
         events.clear();
         book.process(cmd, &mut events);
-        for &ev in &events {
-            if let Event::Trade {
-                maker_id,
-                taker_id,
-                aggressor_side,
-                price,
-                qty,
-                ts_ns,
-                ..
-            } = ev
-            {
-                let is_maker = maker_id.0 >= 10_000_000;
-                let is_taker = taker_id.0 >= 10_000_000;
-                if is_maker || is_taker {
-                    let strat_side = if is_maker {
-                        aggressor_side.opposite()
-                    } else {
-                        aggressor_side
-                    };
-                    let q = qty.0 as i64;
-                    if strat_side == Side::Bid {
-                        pos += q;
-                        cash -= i128::from(price.0) * i128::from(qty.0);
-                    } else {
-                        pos -= q;
-                        cash += i128::from(price.0) * i128::from(qty.0);
-                    }
-                    let notional = (price.0 as f64) * (qty.0 as f64);
-                    let bps = if is_maker {
-                        cfg.maker_fee_bps
-                    } else {
-                        cfg.taker_fee_bps
-                    };
-                    let fee = notional * (bps / 10_000.0);
-                    fees_total += fee;
-                    turnover += qty.0;
-                    orders_filled += 1;
-                    fills.push(FillRecord {
-                        ts_ns,
-                        side: strat_side,
-                        price: price.0,
-                        qty: qty.0,
-                        fee,
-                        is_maker,
-                    });
-                }
-            }
-        }
+        process_strat_events(
+            &events,
+            &cfg,
+            &mut pos,
+            &mut cash,
+            &mut fees_total,
+            &mut turnover,
+            &mut filled_order_ids,
+            &mut fills,
+            &mut pending_markouts,
+            idx,
+        );
 
         if let (Some((b, _)), Some((a, _))) = (book.best_bid(), book.best_ask()) {
             last_mid = (b.0 + a.0) as f64 * 0.5;
         }
 
+        // Mature +15-event markouts (positive = favorable, negative = adverse selection).
+        if !pending_markouts.is_empty() {
+            pending_markouts.retain(|&(target_idx, side, px, qty)| {
+                if idx >= target_idx {
+                    let sign = if side == Side::Bid { 1.0 } else { -1.0 };
+                    let qf = qty as f64;
+                    markout_weighted_sum += sign * (last_mid - px as f64) * qf;
+                    markout_qty_sum += qf;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
         if idx % cfg.strategy_interval == 0 {
             let ctx = MarketContext {
-                ts_ns: cmd_ts + cfg.latency_ns,
+                ts_ns: cmd_ts,
                 best_bid: book.best_bid(),
                 best_ask: book.best_ask(),
                 mid_ticks: last_mid,
@@ -406,78 +654,29 @@ pub fn run_backtest<S: Strategy>(
 
             let strat_orders = strategy.on_tick(&ctx);
             for so in strat_orders {
-                let signed_q = if so.side == Side::Bid {
-                    so.qty.0 as i64
+                let arrive_ts = cmd_ts.saturating_add(cfg.latency_ns);
+                if cfg.latency_ns == 0 {
+                    submit_strategy_order(
+                        so,
+                        arrive_ts,
+                        &cfg,
+                        &mut book,
+                        &mut events,
+                        &mut tracked_ids,
+                        &mut next_strat_id,
+                        &mut orders_submitted,
+                        &mut orders_rejected_risk,
+                        &mut pos,
+                        &mut cash,
+                        &mut fees_total,
+                        &mut turnover,
+                        &mut filled_order_ids,
+                        &mut fills,
+                        &mut pending_markouts,
+                        idx,
+                    );
                 } else {
-                    -(so.qty.0 as i64)
-                };
-                if (pos + signed_q).abs() > cfg.max_position {
-                    orders_rejected_risk += 1;
-                    continue;
-                }
-                let oid = OrderId(next_strat_id);
-                next_strat_id += 1;
-                orders_submitted += 1;
-                events.clear();
-                book.process(
-                    Command::New(NewOrder {
-                        id: oid,
-                        trader: strat_trader,
-                        side: so.side,
-                        order_type: so.order_type,
-                        price: so.price,
-                        qty: so.qty,
-                        ts_ns: ctx.ts_ns,
-                    }),
-                    &mut events,
-                );
-                for &ev in &events {
-                    if let Event::Trade {
-                        maker_id,
-                        taker_id,
-                        aggressor_side,
-                        price,
-                        qty,
-                        ts_ns,
-                        ..
-                    } = ev
-                    {
-                        let is_maker = maker_id.0 >= 10_000_000;
-                        let is_taker = taker_id.0 >= 10_000_000;
-                        if is_maker || is_taker {
-                            let strat_side = if is_maker {
-                                aggressor_side.opposite()
-                            } else {
-                                aggressor_side
-                            };
-                            let q = qty.0 as i64;
-                            if strat_side == Side::Bid {
-                                pos += q;
-                                cash -= i128::from(price.0) * i128::from(qty.0);
-                            } else {
-                                pos -= q;
-                                cash += i128::from(price.0) * i128::from(qty.0);
-                            }
-                            let notional = (price.0 as f64) * (qty.0 as f64);
-                            let bps = if is_maker {
-                                cfg.maker_fee_bps
-                            } else {
-                                cfg.taker_fee_bps
-                            };
-                            let fee = notional * (bps / 10_000.0);
-                            fees_total += fee;
-                            turnover += qty.0;
-                            orders_filled += 1;
-                            fills.push(FillRecord {
-                                ts_ns,
-                                side: strat_side,
-                                price: price.0,
-                                qty: qty.0,
-                                fee,
-                                is_maker,
-                            });
-                        }
-                    }
+                    in_flight.push((arrive_ts, so));
                 }
             }
 
@@ -506,29 +705,14 @@ pub fn run_backtest<S: Strategy>(
         [0.0, 0.0, 0.0]
     };
 
-    let sensitivity_grid = if with_sensitivity {
-        let mut grid = Vec::new();
-        for fee in [0.0, 0.5, 1.5] {
-            for lat in [10_000u64, 50_000, 250_000] {
-                let sub_cfg = BacktestConfig {
-                    taker_fee_bps: fee,
-                    latency_ns: lat,
-                    n_events: cfg.n_events.min(1_500),
-                    ..cfg
-                };
-                let mut fresh_strat = MarketMakerStrategy::default();
-                let r = run_backtest(&mut fresh_strat, sub_cfg, false);
-                grid.push((fee, lat, r.total_pnl));
-            }
-        }
-        grid
-    } else {
-        Vec::new()
-    };
-
     let total_pnl = equity_curve.last().copied().unwrap_or(0.0);
     let fill_rate = if orders_submitted > 0 {
-        (orders_filled as f64) / (orders_submitted as f64)
+        (filled_order_ids.len() as f64 / orders_submitted as f64).min(1.0)
+    } else {
+        0.0
+    };
+    let adverse_selection_ticks = if markout_qty_sum > 0.0 {
+        markout_weighted_sum / markout_qty_sum
     } else {
         0.0
     };
@@ -548,14 +732,15 @@ pub fn run_backtest<S: Strategy>(
         orders_submitted,
         orders_rejected_risk,
         fill_rate,
-        adverse_selection_ticks: 0.0,
+        adverse_selection_ticks,
         final_position: pos,
         equity_curve,
         drawdown_curve,
         inventory_curve,
         fills,
         walk_forward_sharpes,
-        sensitivity_grid,
+        fee_sweep_kind: fee_sweep_kind.to_string(),
+        sensitivity_grid: Vec::new(),
     }
 }
 
@@ -592,5 +777,32 @@ mod tests {
         assert_eq!(r1.state_hash, r2.state_hash);
         assert!((r1.total_pnl - r2.total_pnl).abs() < 1e-9);
         assert_eq!(r1.fills.len(), r2.fills.len());
+    }
+
+    #[test]
+    fn fill_rate_bounded_and_risk_limit_enforced() {
+        for name in ["mm", "ofi", "twap"] {
+            let r = run_builtin_report(name, 42, 4_000);
+            assert!(
+                (0.0..=1.0).contains(&r.fill_rate),
+                "{name} fill_rate out of bounds: {}",
+                r.fill_rate
+            );
+            assert!(
+                r.inventory_curve.iter().all(|&p| p.abs() <= 100),
+                "{name} breached max_position 100"
+            );
+            assert_eq!(r.sensitivity_grid.len(), 9);
+            let distinct = r
+                .sensitivity_grid
+                .iter()
+                .map(|c| (c.2 * 100.0).round() as i64)
+                .collect::<BTreeSet<_>>();
+            assert!(
+                distinct.len() >= 3,
+                "{name} sensitivity grid lacked real variation: {:?}",
+                r.sensitivity_grid
+            );
+        }
     }
 }

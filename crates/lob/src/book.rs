@@ -4,7 +4,8 @@
 use crate::arena::{OrderArena, OrderIdMap, OrderNode, NULL_HANDLE};
 use crate::ladder::SideLadder;
 use crate::types::{
-    BookConfig, Command, Event, NewOrder, OrderId, OrderType, Price, Qty, RejectReason, SeqNo, Side,
+    BookConfig, Command, Event, NewOrder, OrderId, OrderType, Price, Qty, RejectReason, SeqNo,
+    Side, TraderId,
 };
 
 #[derive(Debug, Clone)]
@@ -88,6 +89,46 @@ impl OrderBook {
     #[must_use]
     pub fn total_levels(&self) -> usize {
         self.num_ticks
+    }
+
+    /// Return whether an order with `id` is currently resting in the book.
+    #[must_use]
+    pub fn contains_order(&self, id: OrderId) -> bool {
+        self.id_map.get(id).is_some()
+    }
+
+    /// Return resting order metadata `(side, price, original_qty, leaves_qty, trader)` if active.
+    #[must_use]
+    pub fn active_order_by_id(&self, id: OrderId) -> Option<(Side, Price, Qty, Qty, TraderId)> {
+        let handle = self.id_map.get(id)?;
+        let n = self.arena.get(handle);
+        if n.active {
+            Some((n.side, n.price, n.original_qty, n.leaves_qty, n.trader))
+        } else {
+            None
+        }
+    }
+
+    /// Return `(occupied_level_count, total_resting_qty)` across an entire side.
+    #[must_use]
+    pub fn side_totals(&self, side: Side) -> (usize, u64) {
+        let ladder = match side {
+            Side::Bid => &self.bids,
+            Side::Ask => &self.asks,
+        };
+        let mut levels = 0usize;
+        let mut total_qty = 0u64;
+        for (w_idx, &word) in ladder.bitmap.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let idx = (w_idx << 6) | bit;
+                levels += 1;
+                total_qty = total_qty.saturating_add(ladder.levels[idx].total_qty);
+            }
+        }
+        (levels, total_qty)
     }
 
     /// Collect top `depth` levels on a side as `(Price, Qty)`.
