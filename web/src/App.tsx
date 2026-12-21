@@ -1,7 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DepthLadder } from './components/DepthLadder';
+import { DocView, EngView } from './components/EngDocViews';
+import { EquityChart } from './components/EquityChart';
+import { LiquidityHeatmap } from './components/LiquidityHeatmap';
+import { RptView } from './components/RptView';
 import {
   BacktestReportSchema,
+  STRATEGIES,
   type BacktestReport,
+  type BenchResult,
+  type HeatmapColumn,
   type SimSnapshot,
   type WorkerRequest,
   type WorkerResponse,
@@ -9,6 +17,15 @@ import {
 import { formatNsTime, formatPrice, formatQty, formatSigned } from './utils/format';
 
 type ViewId = 'MKT' | 'RPT' | 'BOOK' | 'ENG' | 'DOC';
+type BlotterTab = 'BLOTTER' | 'EVENTS';
+
+const NAV_ITEMS: Array<{ id: ViewId; num: string }> = [
+  { id: 'MKT', num: '01' },
+  { id: 'RPT', num: '02' },
+  { id: 'BOOK', num: '03' },
+  { id: 'ENG', num: '04' },
+  { id: 'DOC', num: '05' },
+];
 
 const REPORT_FILES = [
   'reports/avellaneda_stoikov_mm_42.json',
@@ -16,67 +33,62 @@ const REPORT_FILES = [
   'reports/twap_execution_42.json',
 ];
 
-function EquityChart({ values, label }: { values: number[]; label: string }) {
-  if (values.length < 2) {
-    return <div style={{ padding: 8, color: 'var(--text-2)' }}>Awaiting {label} data</div>;
-  }
-  const w = 600;
-  const h = 180;
-  const minV = Math.min(...values);
-  const maxV = Math.max(...values);
-  const span = Math.max(maxV - minV, 1);
-  const pts = values
-    .map((v, i) => {
-      const x = (i / (values.length - 1)) * (w - 48) + 8;
-      const y = h - 16 - ((v - minV) / span) * (h - 32);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
-  const last = values[values.length - 1];
-  const color = last >= 0 ? 'var(--up)' : 'var(--down)';
+function fmtStepTiming(ms: number, batchSteps: number): string {
+  if (batchSteps <= 0) return '—';
+  if (ms <= 0) return `<0.1 ms / ${batchSteps}st (timer floor)`;
+  const perStepUs = (ms * 1_000) / batchSteps;
+  const totalStr = ms < 1 ? `${(ms * 1_000).toFixed(0)} µs` : `${ms.toFixed(2)} ms`;
+  const perStr = perStepUs < 1 ? `${(perStepUs * 1_000).toFixed(0)} ns` : `${perStepUs.toFixed(1)} µs`;
+  return `${totalStr} / ${batchSteps}st (${perStr}/st)`;
+}
 
-  return (
-    <svg className="chart-svg" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" aria-label={label}>
-      <line x1="8" y1={h - 16} x2={w - 40} y2={h - 16} stroke="var(--line)" strokeWidth="1" />
-      <polyline fill="none" stroke={color} strokeWidth="1.5" points={pts} />
-      <text x={w - 36} y={20} fill="var(--text-1)" fontSize="10" fontFamily="var(--font-mono)">
-        {formatSigned(maxV, 0)}
-      </text>
-      <text x={w - 36} y={h - 14} fill="var(--text-1)" fontSize="10" fontFamily="var(--font-mono)">
-        {formatSigned(minV, 0)}
-      </text>
-    </svg>
-  );
+function statusChipClass(status: string): string {
+  if (status === 'FILLED' || status === 'RESTING' || status === 'PARTIAL') return 'status-chip is-up';
+  if (status === 'REJECT' || status === 'RISK_REJECT') return 'status-chip is-down';
+  return 'status-chip';
 }
 
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const saved = localStorage.getItem('lobsim_theme');
     if (saved === 'light' || saved === 'dark') return saved;
-    return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+    return 'dark';
   });
   const [view, setView] = useState<ViewId>('MKT');
   const [snap, setSnap] = useState<SimSnapshot | null>(null);
-  const [opLatMs, setOpLatMs] = useState<number>(0);
+  const [heatmapCols, setHeatmapCols] = useState<HeatmapColumn[]>([]);
+  const [initLatMs, setInitLatMs] = useState<number>(0);
+  const [lastStepMs, setLastStepMs] = useState<number>(0);
+  const [lastBatchSteps, setLastBatchSteps] = useState<number>(0);
   const [running, setRunning] = useState<boolean>(false);
   const [speed, setSpeed] = useState<number>(10);
   const [stratId, setStratId] = useState<number>(0);
   const [seed, setSeed] = useState<number>(42);
-  const [paramA, setParamA] = useState<number>(2.0);
-  const [paramB, setParamB] = useState<number>(0.25);
+  const [paramA, setParamA] = useState<number>(STRATEGIES[0].paramA.defaultValue);
+  const [paramB, setParamB] = useState<number>(STRATEGIES[0].paramB.defaultValue);
+  const [seedInput, setSeedInput] = useState<string>('42');
+  const [paramAInput, setParamAInput] = useState<string>(String(STRATEGIES[0].paramA.defaultValue));
+  const [paramBInput, setParamBInput] = useState<string>(String(STRATEGIES[0].paramB.defaultValue));
   const [tapePaused, setTapePaused] = useState<boolean>(false);
+  const [blotterTab, setBlotterTab] = useState<BlotterTab>('BLOTTER');
   const [workerErr, setWorkerErr] = useState<string>('');
+  const [notice, setNotice] = useState<{ text: string; tone: 'up' | 'down' } | null>(null);
+  const [wasmBytes, setWasmBytes] = useState<number | null>(null);
 
   // BOOK playground order ticket state
   const [ordSide, setOrdSide] = useState<0 | 1>(0);
   const [ordType, setOrdType] = useState<number>(0);
-  const [ordPx, setOrdPx] = useState<number>(10000);
-  const [ordQty, setOrdQty] = useState<number>(5);
+  const [ordPx, setOrdPx] = useState<string>('10000');
+  const [ordQty, setOrdQty] = useState<string>('5');
 
   // RPT precomputed JSON reports
   const [reports, setReports] = useState<BacktestReport[]>([]);
   const [selectedRptIdx, setSelectedRptIdx] = useState<number>(0);
   const [rptError, setRptError] = useState<string>('');
+
+  // ENG live browser benchmark
+  const [benchResult, setBenchResult] = useState<BenchResult | null>(null);
+  const [benchRunning, setBenchRunning] = useState<boolean>(false);
 
   // Keyboard overlays
   const [cmdOpen, setCmdOpen] = useState<boolean>(false);
@@ -84,6 +96,24 @@ export function App() {
   const [helpOpen, setHelpOpen] = useState<boolean>(false);
 
   const workerRef = useRef<Worker | null>(null);
+  const stratMeta = STRATEGIES[stratId] ?? STRATEGIES[0];
+
+  const getWasmUrl = () => new URL('lobsim_wasm.wasm', window.location.href).href;
+
+  const postInit = useCallback(
+    (nextSeed: number, nextStratId: number, nextA: number, nextB: number) => {
+      setRunning(false);
+      workerRef.current?.postMessage({
+        type: 'init',
+        seed: nextSeed,
+        stratId: nextStratId,
+        paramA: nextA,
+        paramB: nextB,
+        wasmUrl: getWasmUrl(),
+      } satisfies WorkerRequest);
+    },
+    [],
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -95,16 +125,71 @@ export function App() {
     workerRef.current = w;
     w.onmessage = (e: MessageEvent<WorkerResponse>) => {
       if (e.data.type === 'snapshot') {
-        setSnap(e.data.data);
-        setOpLatMs(e.data.opLatencyMs);
+        const nextSnap = e.data.data;
+        setSnap(nextSnap);
         setWorkerErr('');
+        const col: HeatmapColumn = {
+          cursor: nextSnap.cursor,
+          mid: nextSnap.mid,
+          bids: nextSnap.bids,
+          asks: nextSnap.asks,
+        };
+        if (e.data.kind === 'init') {
+          setInitLatMs(e.data.opLatencyMs);
+          setLastStepMs(0);
+          setLastBatchSteps(0);
+          setHeatmapCols([col]);
+        } else if (e.data.kind === 'step') {
+          setLastStepMs(e.data.opLatencyMs);
+          setLastBatchSteps(e.data.batchSteps);
+          setHeatmapCols((prev) => [...prev.slice(-71), col]);
+        } else {
+          setHeatmapCols((prev) =>
+            prev.length === 0 ? [col] : [...prev.slice(0, -1), col],
+          );
+          if (e.data.kind === 'submit' || e.data.kind === 'cancel' || e.data.kind === 'cancelAllManual') {
+            const latest = nextSnap.blotter[0];
+            if (latest) {
+              const isErr = latest.status === 'REJECT' || latest.status === 'RISK_REJECT';
+              setNotice({
+                text: `${latest.role} #${latest.id} ${latest.status}: ${latest.detail}`,
+                tone: isErr ? 'down' : 'up',
+              });
+            }
+          }
+        }
+      } else if (e.data.type === 'bench') {
+        setBenchResult(e.data.result);
+        setBenchRunning(false);
+        setNotice({
+          text: `Browser WASM bench: ${Math.round(e.data.result.msgsPerSec).toLocaleString('en-US')} msgs/s (${Math.round(e.data.result.meanNsPerOp)} ns/op mean)`,
+          tone: 'up',
+        });
       } else if (e.data.type === 'error') {
         setWorkerErr(e.data.message);
+        setBenchRunning(false);
       }
     };
-    const wasmUrl = new URL('lobsim_wasm.wasm', window.location.href).href;
-    const initMsg: WorkerRequest = { type: 'init', seed, stratId, paramA, paramB, wasmUrl };
-    w.postMessage(initMsg);
+
+    const url = getWasmUrl();
+    fetch(url, { method: 'HEAD' })
+      .then((resp) => {
+        const len = Number(resp.headers.get('content-length'));
+        if (Number.isFinite(len) && len > 0) setWasmBytes(len);
+      })
+      .catch(() => {
+        // Optional metadata only
+      });
+
+    w.postMessage({
+      type: 'init',
+      seed: 42,
+      stratId: 0,
+      paramA: STRATEGIES[0].paramA.defaultValue,
+      paramB: STRATEGIES[0].paramB.defaultValue,
+      wasmUrl: url,
+    } satisfies WorkerRequest);
+
     return () => w.terminate();
   }, []);
 
@@ -125,22 +210,42 @@ export function App() {
     if (!running) return;
     const timer = window.setInterval(() => {
       workerRef.current?.postMessage({ type: 'step', nSteps: speed } satisfies WorkerRequest);
-    }, 34); // <= 30 fps snapshot cadence
+    }, 34);
     return () => window.clearInterval(timer);
   }, [running, speed]);
 
+  const runBench = useCallback(() => {
+    setBenchRunning(true);
+    setView('ENG');
+    workerRef.current?.postMessage({
+      type: 'bench',
+      nOps: 95_000,
+      wasmUrl: getWasmUrl(),
+    } satisfies WorkerRequest);
+  }, []);
+
+  const stepOnce = useCallback(() => {
+    workerRef.current?.postMessage({ type: 'step', nSteps: speed } satisfies WorkerRequest);
+  }, [speed]);
+
+  const sendInit = useCallback(() => {
+    postInit(seed, stratId, paramA, paramB);
+  }, [postInit, seed, stratId, paramA, paramB]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const tag = document.activeElement?.tagName;
+      const typing = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
       if ((e.key === '/' || (e.ctrlKey && e.key.toLowerCase() === 'k')) && !cmdOpen) {
         e.preventDefault();
         setCmdOpen(true);
         setCmdText('');
-      } else if (e.key === '?' && document.activeElement?.tagName !== 'INPUT') {
+      } else if (e.key === '?' && !typing) {
         setHelpOpen((v) => !v);
       } else if (e.key === 'Escape') {
         setCmdOpen(false);
         setHelpOpen(false);
-      } else if (document.activeElement?.tagName !== 'INPUT') {
+      } else if (!typing) {
         if (e.key === '1') setView('MKT');
         else if (e.key === '2') setView('RPT');
         else if (e.key === '3') setView('BOOK');
@@ -152,40 +257,107 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [cmdOpen]);
 
-  const sendInit = () => {
-    setRunning(false);
-    const wasmUrl = new URL('lobsim_wasm.wasm', window.location.href).href;
-    workerRef.current?.postMessage({ type: 'init', seed, stratId, paramA, paramB, wasmUrl } satisfies WorkerRequest);
+  const handleStrategyChange = (nextId: number) => {
+    const meta = STRATEGIES[nextId] ?? STRATEGIES[0];
+    setStratId(nextId);
+    setParamA(meta.paramA.defaultValue);
+    setParamB(meta.paramB.defaultValue);
+    setParamAInput(String(meta.paramA.defaultValue));
+    setParamBInput(String(meta.paramB.defaultValue));
+    postInit(seed, nextId, meta.paramA.defaultValue, meta.paramB.defaultValue);
   };
 
-  const stepOnce = () => {
-    workerRef.current?.postMessage({ type: 'step', nSteps: speed } satisfies WorkerRequest);
+  const commitSeed = (raw: string) => {
+    setSeedInput(raw);
+    const num = Number(raw);
+    if (Number.isFinite(num) && Number.isInteger(num) && num >= 1 && num <= 999_999) {
+      setSeed(num);
+      postInit(num, stratId, paramA, paramB);
+    }
+  };
+
+  const commitParamA = (raw: string) => {
+    setParamAInput(raw);
+    const num = Number(raw);
+    const meta = stratMeta.paramA;
+    if (raw.trim() !== '' && Number.isFinite(num) && num >= meta.min && num <= meta.max) {
+      setParamA(num);
+      postInit(seed, stratId, num, paramB);
+    }
+  };
+
+  const commitParamB = (raw: string) => {
+    setParamBInput(raw);
+    const num = Number(raw);
+    const meta = stratMeta.paramB;
+    if (raw.trim() !== '' && Number.isFinite(num) && num >= meta.min && num <= meta.max) {
+      setParamB(num);
+      postInit(seed, stratId, paramA, num);
+    }
   };
 
   const submitManualOrder = () => {
+    const px = Number(ordPx);
+    const qty = Number(ordQty);
+    if (!Number.isInteger(px) || (ordType !== 1 && (px < 9000 || px > 11000))) {
+      setWorkerErr('Price must be an integer tick between 9,000 and 11,000 (ignored for Market).');
+      return;
+    }
+    if (!Number.isInteger(qty) || qty < 1) {
+      setWorkerErr('Qty must be a positive integer (lots ≥ 1).');
+      return;
+    }
     workerRef.current?.postMessage({
       type: 'submit',
       side: ordSide,
       orderType: ordType,
-      price: ordPx,
-      qty: ordQty,
+      price: ordType === 1 ? 10000 : px,
+      qty,
     } satisfies WorkerRequest);
+  };
+
+  const cancelOrder = (orderId: number) => {
+    workerRef.current?.postMessage({ type: 'cancel', orderId } satisfies WorkerRequest);
+  };
+
+  const cancelAllManual = () => {
+    workerRef.current?.postMessage({ type: 'cancelAllManual' } satisfies WorkerRequest);
+  };
+
+  const handleSelectPrice = (px: number, side: 0 | 1) => {
+    setOrdPx(String(px));
+    setOrdSide(side);
+    if (view !== 'BOOK') setView('BOOK');
   };
 
   const bestBid = snap?.bids[0]?.[0] ?? 0;
   const bestAsk = snap?.asks[0]?.[0] ?? 0;
   const spread = bestBid > 0 && bestAsk > 0 ? bestAsk - bestBid : 0;
-
-  const activeRpt = reports[selectedRptIdx] ?? null;
+  const maxPos = snap?.max_position ?? 100;
+  const posPct = Math.min(100, Math.abs(snap?.pos ?? 0) / maxPos * 100);
+  const manualOpenCount = useMemo(
+    () => (snap?.open_orders ?? []).filter((o) => o.role === 'MANUAL').length,
+    [snap],
+  );
+  const maxTradeQty = useMemo(
+    () => Math.max(1, ...(snap?.trades ?? []).map((t) => t.qty)),
+    [snap],
+  );
 
   const exportCsv = () => {
-    if (!snap) return;
-    const rows = ['ts,px,qty,side', ...snap.trades.map((t) => `${t.ts},${t.px},${t.qty},${t.side}`)];
-    const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
+    if (!snap || snap.trades.length === 0) return;
+    const rows = [
+      'ts_ns,time,px,qty,aggressor_side',
+      ...snap.trades.map((t) => `${t.ts},${formatNsTime(t.ts)},${t.px},${t.qty},${t.side}`),
+    ];
+    const blob = new Blob([rows.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `lobsim_trades_seed${seed}.csv`;
+    a.href = url;
+    a.download = `lobsim_trades_seed${snap.seed}_c${snap.cursor}.csv`;
     a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    setNotice({ text: `Exported ${snap.trades.length} trades to CSV.`, tone: 'up' });
   };
 
   const runCommand = () => {
@@ -193,25 +365,57 @@ export function App() {
     if (c === 'MKT' || c === 'RPT' || c === 'BOOK' || c === 'ENG' || c === 'DOC') setView(c);
     else if (c === 'START') setRunning(true);
     else if (c === 'PAUSE' || c === 'STOP') setRunning(false);
+    else if (c === 'STEP') stepOnce();
     else if (c === 'RESET') sendInit();
+    else if (c === 'BENCH') runBench();
     else if (c === 'THEME') setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
     setCmdOpen(false);
   };
 
-  const maxBidCum = useMemo(() => (snap?.bids ?? []).reduce((a, [, q]) => a + q, 1), [snap]);
-  const maxAskCum = useMemo(() => (snap?.asks ?? []).reduce((a, [, q]) => a + q, 1), [snap]);
+  const committedMeta = STRATEGIES[snap?.strat_id ?? stratId] ?? STRATEGIES[0];
 
   return (
     <div className="terminal-shell">
       <header className="topbar">
-        <span className="wordmark">LOBSIM</span>
+        <span className="wordmark">LobSim</span>
         <span className="tb-sep" />
-        <span className="tb-meta">SIM-EQ1</span>
-        <span className="badge">{view === 'RPT' ? 'REPLAY/RPT' : 'SIM'}</span>
+        <span className="tb-meta" style={{ color: 'var(--text-0)', fontWeight: 600 }}>
+          SIM-EQ1
+        </span>
+        <span className={`badge${workerErr ? ' badge-err' : ''}`}>
+          {view === 'RPT' ? 'REPORT' : workerErr ? 'ERR' : 'SIM'}
+        </span>
+        <span className="tb-meta">
+          MID <strong style={{ color: 'var(--text-0)' }}>{snap ? snap.mid.toFixed(1) : '—'}</strong>
+        </span>
+        <span className="tb-meta">SPR {spread}</span>
+        <span className="tb-meta">
+          POS{' '}
+          <strong className={(snap?.pos ?? 0) >= 0 ? 'up' : 'down'}>
+            {formatSigned(snap?.pos ?? 0, 0)}
+          </strong>
+          /{maxPos}
+        </span>
         <span className="tb-meta">STEP {snap?.cursor ?? 0}</span>
         <span className="tb-meta">HASH {snap?.state_hash ?? '0x0'}</span>
+
         <div className="tb-right">
-          <span className="tb-meta">{workerErr ? `ERR: ${workerErr}` : running ? 'WASM: RUN' : 'WASM: IDLE'}</span>
+          <a className="tb-link" href="../" title="Back to Lab">
+            ← LAB
+          </a>
+          <a
+            className="tb-link"
+            href="https://github.com/DhruvKithany/LobSim"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GITHUB
+          </a>
+          <span className="tb-sep" />
+          <span className="tb-meta">
+            <span className={`status-dot${workerErr ? ' is-err' : running ? ' is-live' : ''}`} />
+            {workerErr ? 'WASM ERR' : running ? 'RUN' : 'IDLE'}
+          </span>
           <button type="button" onClick={() => setCmdOpen(true)} title="Command bar (/)">
             CMD /
           </button>
@@ -228,16 +432,45 @@ export function App() {
         </div>
       </header>
 
+      {workerErr && (
+        <div className="alert-banner" role="alert">
+          <span>
+            <strong>ERR:</strong> {workerErr}
+          </span>
+          <button type="button" className="btn-xs btn-danger" onClick={() => setWorkerErr('')}>
+            DISMISS
+          </button>
+        </div>
+      )}
+
+      {!workerErr && notice && (
+        <div className={notice.tone === 'down' ? 'alert-banner' : 'notice-banner'} role="status">
+          <span>{notice.text}</span>
+          <button
+            type="button"
+            className={`btn-xs${notice.tone === 'down' ? ' btn-danger' : ''}`}
+            onClick={() => setNotice(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       <div className="body-row">
         <nav className="rail" aria-label="Primary views">
-          {(['MKT', 'RPT', 'BOOK', 'ENG', 'DOC'] as ViewId[]).map((v) => (
+          {NAV_ITEMS.map(({ id, num }) => (
             <button
-              key={v}
+              key={id}
               type="button"
-              className={`rail-btn${view === v ? ' is-active' : ''}`}
-              onClick={() => setView(v)}
+              className={`rail-btn${view === id ? ' is-active' : ''}`}
+              onClick={() => {
+                setView(id);
+                setNotice(null);
+              }}
+              aria-current={view === id ? 'page' : undefined}
             >
-              {v}
+              <span className="rail-num">{num}</span>
+              <span>{id}</span>
             </button>
           ))}
         </nav>
@@ -246,120 +479,160 @@ export function App() {
           {view === 'MKT' && (
             <>
               <div className="ctrl-strip">
-                <span className="ctrl-label">Strategy</span>
-                <select value={stratId} onChange={(e) => setStratId(Number(e.target.value))}>
-                  <option value={0}>Avellaneda-Stoikov MM</option>
-                  <option value={1}>OFI Momentum</option>
-                  <option value={2}>TWAP Execution</option>
-                </select>
-                <span className="ctrl-label">Seed</span>
-                <input
-                  type="number"
-                  value={seed}
-                  min={1}
-                  max={999999}
-                  style={{ width: 72 }}
-                  onChange={(e) => setSeed(Number(e.target.value) || 42)}
-                />
-                <span className="ctrl-label">P1</span>
-                <input
-                  type="number"
-                  step={0.5}
-                  value={paramA}
-                  min={1}
-                  max={100}
-                  style={{ width: 60 }}
-                  onChange={(e) => setParamA(Number(e.target.value) || 1)}
-                />
-                <span className="ctrl-label">P2</span>
-                <input
-                  type="number"
-                  step={0.05}
-                  value={paramB}
-                  min={0}
-                  max={50}
-                  style={{ width: 60 }}
-                  onChange={(e) => setParamB(Number(e.target.value) || 0)}
-                />
-                <span className="ctrl-label">Speed</span>
-                <select value={speed} onChange={(e) => setSpeed(Number(e.target.value))}>
-                  <option value={1}>1x</option>
-                  <option value={10}>10x</option>
-                  <option value={100}>MAX</option>
-                </select>
-                <button type="button" className={running ? 'btn-active' : ''} onClick={() => setRunning((r) => !r)}>
-                  {running ? 'PAUSE' : 'START'}
-                </button>
-                <button type="button" onClick={stepOnce} disabled={running}>
-                  STEP
-                </button>
-                <button type="button" onClick={sendInit}>
-                  RESET
-                </button>
+                <div className="ctrl-group">
+                  <label className="ctrl-label" htmlFor="ctl-strat">
+                    Strategy
+                  </label>
+                  <select
+                    id="ctl-strat"
+                    value={stratId}
+                    onChange={(e) => handleStrategyChange(Number(e.target.value))}
+                    title={stratMeta.summary}
+                  >
+                    {STRATEGIES.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="ctrl-group">
+                  <label className="ctrl-label" htmlFor="ctl-seed">
+                    Seed
+                  </label>
+                  <input
+                    id="ctl-seed"
+                    type="number"
+                    value={seedInput}
+                    min={1}
+                    max={999999}
+                    step={1}
+                    style={{ width: 66 }}
+                    onChange={(e) => commitSeed(e.target.value)}
+                  />
+                </div>
+
+                <div className="ctrl-group" title={stratMeta.paramA.desc}>
+                  <label className="ctrl-label" htmlFor="ctl-pa">
+                    {stratMeta.paramA.label}
+                  </label>
+                  <input
+                    id="ctl-pa"
+                    type="number"
+                    step={stratMeta.paramA.step}
+                    value={paramAInput}
+                    min={stratMeta.paramA.min}
+                    max={stratMeta.paramA.max}
+                    style={{ width: 58 }}
+                    onChange={(e) => commitParamA(e.target.value)}
+                  />
+                  <span className="ctrl-unit">{stratMeta.paramA.unit}</span>
+                </div>
+
+                <div className="ctrl-group" title={stratMeta.paramB.desc}>
+                  <label className="ctrl-label" htmlFor="ctl-pb">
+                    {stratMeta.paramB.label}
+                  </label>
+                  <input
+                    id="ctl-pb"
+                    type="number"
+                    step={stratMeta.paramB.step}
+                    value={paramBInput}
+                    min={stratMeta.paramB.min}
+                    max={stratMeta.paramB.max}
+                    style={{ width: 58 }}
+                    onChange={(e) => commitParamB(e.target.value)}
+                  />
+                  <span className="ctrl-unit">{stratMeta.paramB.unit}</span>
+                </div>
+
+                <div className="ctrl-group">
+                  <label className="ctrl-label" htmlFor="ctl-speed">
+                    Batch
+                  </label>
+                  <select
+                    id="ctl-speed"
+                    value={speed}
+                    onChange={(e) => setSpeed(Number(e.target.value))}
+                  >
+                    <option value={1}>1 st</option>
+                    <option value={10}>10 st</option>
+                    <option value={100}>100 st</option>
+                  </select>
+                </div>
+
+                <div className="ctrl-actions">
+                  <button
+                    type="button"
+                    className={running ? 'btn-active' : ''}
+                    onClick={() => setRunning((r) => !r)}
+                  >
+                    {running ? 'PAUSE' : 'START'}
+                  </button>
+                  <button type="button" onClick={stepOnce} disabled={running}>
+                    STEP {speed}
+                  </button>
+                  <button type="button" onClick={sendInit}>
+                    RESET
+                  </button>
+                </div>
               </div>
 
               <div className="mkt-grid">
-                <section className="panel">
-                  <div className="panel-head">
-                    <span>Order Book Ladder</span>
-                    <span>DEPTH {snap?.active_orders ?? 0}</span>
-                  </div>
-                  <div className="panel-body">
-                    <table className="term-table">
-                      <thead>
-                        <tr>
-                          <th className="num">Qty</th>
-                          <th className="num">Px</th>
-                          <th>Side</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {[...(snap?.asks ?? [])].reverse().map(([px, qty]) => (
-                          <tr key={`a-${px}`} className="ask-row">
-                            <td className="num">{formatQty(qty)}</td>
-                            <td className="num down">{formatPrice(px)}</td>
-                            <td className="down">
-                              S ({((qty / maxAskCum) * 100).toFixed(0)}%)
-                            </td>
-                          </tr>
-                        ))}
-                        <tr className="spread-row">
-                          <td colSpan={3}>
-                            MID {snap?.mid.toFixed(1) ?? '—'} | SPREAD {spread}
-                          </td>
-                        </tr>
-                        {(snap?.bids ?? []).map(([px, qty]) => (
-                          <tr key={`b-${px}`} className="bid-row">
-                            <td className="num">{formatQty(qty)}</td>
-                            <td className="num up">{formatPrice(px)}</td>
-                            <td className="up">
-                              B ({((qty / maxBidCum) * 100).toFixed(0)}%)
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
+                <DepthLadder snap={snap} sectionNum="01" onSelectPrice={handleSelectPrice} />
+
+                <div className="center-stack">
+                  <section className="panel">
+                    <div className="panel-head">
+                      <span>
+                        <span className="sec-num">02</span>Price-Time Liquidity Heatmap
+                      </span>
+                      <span className="muted">MID TRACE · GREEN=BID · RED=ASK</span>
+                    </div>
+                    <div className="panel-body" style={{ overflow: 'hidden' }}>
+                      <LiquidityHeatmap columns={heatmapCols} theme={theme} />
+                    </div>
+                  </section>
+
+                  <section className="panel">
+                    <div className="panel-head">
+                      <span>
+                        <span className="sec-num">03</span>Equity Curve (Mark-to-Market)
+                      </span>
+                      <span className={(snap?.equity ?? 0) >= 0 ? 'up' : 'down'}>
+                        {formatSigned(snap?.equity ?? 0)}
+                      </span>
+                    </div>
+                    <div className="panel-body" style={{ overflow: 'hidden' }}>
+                      <EquityChart
+                        values={snap?.equity_curve ?? []}
+                        label="Live equity curve"
+                        minSpan={25}
+                      />
+                    </div>
+                  </section>
+                </div>
 
                 <section className="panel">
                   <div className="panel-head">
-                    <span>Equity Curve (Simulated Ticks)</span>
-                    <span>{formatSigned(snap?.equity ?? 0)}</span>
-                  </div>
-                  <div className="panel-body" style={{ overflow: 'hidden' }}>
-                    <EquityChart values={snap?.equity_curve ?? []} label="Equity curve" />
-                  </div>
-                </section>
-
-                <section className="panel">
-                  <div className="panel-head">
-                    <span>Time &amp; Sales</span>
+                    <span>
+                      <span className="sec-num">04</span>Time &amp; Sales
+                    </span>
                     <div style={{ display: 'flex', gap: 4 }}>
-                      <button type="button" style={{ height: 18 }} onClick={() => setTapePaused((p) => !p)}>
+                      <button
+                        type="button"
+                        className="btn-xs"
+                        onClick={() => setTapePaused((p) => !p)}
+                      >
                         {tapePaused ? 'RESUME' : 'PAUSE'}
                       </button>
-                      <button type="button" style={{ height: 18 }} onClick={exportCsv}>
+                      <button
+                        type="button"
+                        className="btn-xs"
+                        onClick={exportCsv}
+                        disabled={!snap || snap.trades.length === 0}
+                      >
                         CSV
                       </button>
                     </div>
@@ -376,10 +649,21 @@ export function App() {
                       </thead>
                       <tbody>
                         {(!tapePaused ? snap?.trades ?? [] : []).map((t, idx) => (
-                          <tr key={`${t.ts}-${idx}`}>
-                            <td>{formatNsTime(t.ts)}</td>
-                            <td className={`num ${t.side === 'B' ? 'up' : 'down'}`}>{formatPrice(t.px)}</td>
-                            <td className="num">{formatQty(t.qty)}</td>
+                          <tr key={`${t.ts}-${t.px}-${idx}`}>
+                            <td className="muted">{formatNsTime(t.ts)}</td>
+                            <td className={`num ${t.side === 'B' ? 'up' : 'down'}`}>
+                              {formatPrice(t.px)}
+                            </td>
+                            <td className="num tape-row-wrap">
+                              <span
+                                className="tape-bar"
+                                style={{
+                                  width: `${Math.min(100, (t.qty / maxTradeQty) * 100).toFixed(0)}%`,
+                                  background: t.side === 'B' ? 'var(--up-tint)' : 'var(--down-tint)',
+                                }}
+                              />
+                              <span style={{ position: 'relative' }}>{formatQty(t.qty)}</span>
+                            </td>
                             <td className={t.side === 'B' ? 'up' : 'down'}>{t.side}</td>
                           </tr>
                         ))}
@@ -389,268 +673,444 @@ export function App() {
                 </section>
 
                 <section className="panel pos-strip">
-                  <div>
+                  <div className="risk-panel">
                     <div className="panel-head">
-                      <span>Position &amp; Risk</span>
-                      <span>LIMIT 100</span>
+                      <span>
+                        <span className="sec-num">05</span>Position &amp; Risk
+                      </span>
+                      <span>HARD LIMIT ±{maxPos}</span>
                     </div>
-                    <div className="kpi-row">
-                      <div className="kpi-item">
-                        <span className="kpi-lbl">Pos</span>
-                        <span className={(snap?.pos ?? 0) >= 0 ? 'up' : 'down'}>
-                          {formatSigned(snap?.pos ?? 0, 0)}
-                        </span>
+                    <div className="kpi-grid">
+                      <div className="kpi-cell">
+                        <div className="kpi-lbl">Net Position</div>
+                        <div className={`kpi-val ${(snap?.pos ?? 0) >= 0 ? 'up' : 'down'}`}>
+                          {formatSigned(snap?.pos ?? 0, 0)}{' '}
+                          <span className="dim" style={{ fontSize: 10 }}>
+                            lots
+                          </span>
+                        </div>
                       </div>
-                      <div className="kpi-item">
-                        <span className="kpi-lbl">Net PnL</span>
-                        <span className={(snap?.equity ?? 0) >= 0 ? 'up' : 'down'}>
+                      <div className="kpi-cell">
+                        <div className="kpi-lbl">Net PnL</div>
+                        <div className={`kpi-val ${(snap?.equity ?? 0) >= 0 ? 'up' : 'down'}`}>
                           {formatSigned(snap?.equity ?? 0)}
-                        </span>
+                        </div>
                       </div>
-                      <div className="kpi-item">
-                        <span className="kpi-lbl">Fees</span>
-                        <span>{formatSigned(-(snap?.fees ?? 0))}</span>
+                      <div className="kpi-cell">
+                        <div className="kpi-lbl">Fees (Rebate +)</div>
+                        <div className={`kpi-val ${(snap?.fees ?? 0) <= 0 ? 'up' : 'down'}`}>
+                          {formatSigned(-(snap?.fees ?? 0))}
+                        </div>
+                      </div>
+                      <div className="kpi-cell">
+                        <div className="kpi-lbl">Risk Rejects</div>
+                        <div className={`kpi-val ${(snap?.risk_rejects ?? 0) > 0 ? 'down' : ''}`}>
+                          {snap?.risk_rejects ?? 0}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="risk-meter">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10 }}>
+                        <span className="down">-{maxPos}</span>
+                        <span className="muted">
+                          OPEN +{snap?.open_bid_qty ?? 0} / -{snap?.open_ask_qty ?? 0}
+                        </span>
+                        <span className="up">+{maxPos}</span>
+                      </div>
+                      <div className="risk-track">
+                        <div className="risk-center" />
+                        <div
+                          className="risk-fill"
+                          style={{
+                            left: (snap?.pos ?? 0) >= 0 ? '50%' : `${50 - posPct / 2}%`,
+                            width: `${posPct / 2}%`,
+                            background: (snap?.pos ?? 0) >= 0 ? 'var(--up)' : 'var(--down)',
+                          }}
+                        />
                       </div>
                     </div>
                   </div>
-                  <div style={{ borderLeft: '1px solid var(--line)' }}>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
                     <div className="panel-head">
-                      <span>Engine Events</span>
+                      <span>
+                        <span className="sec-num">06</span>Order Blotter &amp; Engine Log
+                      </span>
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        <button
+                          type="button"
+                          className={`btn-xs${blotterTab === 'BLOTTER' ? ' btn-active' : ''}`}
+                          onClick={() => setBlotterTab('BLOTTER')}
+                        >
+                          BLOTTER ({snap?.blotter.length ?? 0})
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn-xs${blotterTab === 'EVENTS' ? ' btn-active' : ''}`}
+                          onClick={() => setBlotterTab('EVENTS')}
+                        >
+                          EVENTS ({snap?.events.length ?? 0})
+                        </button>
+                      </div>
                     </div>
-                    <div className="panel-body" style={{ padding: '4px 8px', fontSize: 11, color: 'var(--text-1)' }}>
-                      {(snap?.events ?? []).slice(0, 6).map((ev, i) => (
-                        <div key={i}>{ev}</div>
-                      ))}
+                    <div className="panel-body">
+                      {blotterTab === 'BLOTTER' ? (
+                        <table className="term-table">
+                          <thead>
+                            <tr>
+                              <th>Time</th>
+                              <th>ID</th>
+                              <th>Role</th>
+                              <th>Side</th>
+                              <th>Type</th>
+                              <th className="num">Px</th>
+                              <th className="num">Qty</th>
+                              <th>Status</th>
+                              <th>Detail</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {(snap?.blotter ?? []).map((b, i) => (
+                              <tr key={`${b.id}-${b.status}-${i}`}>
+                                <td className="muted">{formatNsTime(b.ts)}</td>
+                                <td>#{b.id}</td>
+                                <td className="muted">{b.role}</td>
+                                <td className={b.side === 'BUY' ? 'up' : b.side === 'SELL' ? 'down' : ''}>
+                                  {b.side}
+                                </td>
+                                <td>{b.type}</td>
+                                <td className="num">{b.px > 0 ? formatPrice(b.px) : '—'}</td>
+                                <td className="num">{b.qty > 0 ? formatQty(b.qty) : '—'}</td>
+                                <td>
+                                  <span className={statusChipClass(b.status)}>{b.status}</span>
+                                </td>
+                                <td className="muted">{b.detail}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      ) : (
+                        <div style={{ padding: '4px 8px', fontSize: 11, color: 'var(--text-1)' }}>
+                          {(snap?.events ?? []).map((ev, i) => (
+                            <div
+                              key={i}
+                              className={ev.includes('REJECT') ? 'down' : ''}
+                              style={{ borderBottom: '1px solid var(--line)', padding: '2px 0' }}
+                            >
+                              {ev}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
                 </section>
               </div>
 
               <footer className="telemetry-strip">
-                <span>BROWSER TIMING (WORKER): {opLatMs.toFixed(2)} ms/batch</span>
-                <span>ACTIVE ORDERS: {snap?.active_orders ?? 0}</span>
-                <span>SEED: {seed}</span>
-                <span>STATE HASH: {snap?.state_hash ?? '0x0'}</span>
+                <span>
+                  CFG: {committedMeta.code} {committedMeta.paramA.shortLabel}={snap?.param_a ?? paramA}{' '}
+                  {committedMeta.paramB.shortLabel}={snap?.param_b ?? paramB} SEED={snap?.seed ?? seed}
+                </span>
+                <span>INIT: {initLatMs.toFixed(1)} ms</span>
+                <span>BATCH: {fmtStepTiming(lastStepMs, lastBatchSteps)}</span>
+                <span>ORD: {snap?.active_orders ?? 0}</span>
+                <span>STALE CXL SKIP: {snap?.stale_cancels_skipped ?? 0}</span>
+                <span>
+                  <button
+                    type="button"
+                    className="btn-xs"
+                    onClick={runBench}
+                    disabled={benchRunning}
+                  >
+                    {benchRunning ? 'BENCH…' : 'RUN BENCH'}
+                  </button>
+                </span>
               </footer>
             </>
           )}
 
           {view === 'RPT' && (
-            <div className="rpt-grid">
-              <section className="panel">
-                <div className="panel-head">
-                  <span>Precomputed Backtest Reports</span>
-                </div>
-                <div className="panel-body">
-                  {rptError && <div style={{ padding: 8, color: 'var(--down)' }}>{rptError}</div>}
-                  <table className="term-table">
-                    <thead>
-                      <tr>
-                        <th>Strategy</th>
-                        <th className="num">PnL</th>
-                        <th className="num">Sharpe</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {reports.map((r, idx) => (
-                        <tr
-                          key={r.strategy}
-                          onClick={() => setSelectedRptIdx(idx)}
-                          style={{
-                            cursor: 'pointer',
-                            background: idx === selectedRptIdx ? 'var(--bg-2)' : undefined,
-                          }}
-                        >
-                          <td>{r.strategy}</td>
-                          <td className={`num ${r.total_pnl >= 0 ? 'up' : 'down'}`}>{formatSigned(r.total_pnl)}</td>
-                          <td className={`num ${r.sharpe >= 0 ? 'up' : 'down'}`}>{formatSigned(r.sharpe, 3)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-
-              <section className="panel">
-                <div className="panel-head">
-                  <span>{activeRpt ? `${activeRpt.strategy} (${activeRpt.mode})` : 'Select Report'}</span>
-                  <span>{activeRpt ? `SEED ${activeRpt.seed}` : ''}</span>
-                </div>
-                <div className="panel-body" style={{ padding: 12 }}>
-                  {activeRpt && (
-                    <>
-                      <div className="kpi-row">
-                        <div className="kpi-item">
-                          <span className="kpi-lbl">Sharpe (95% CI)</span>
-                          <span>
-                            {formatSigned(activeRpt.sharpe, 3)} [{formatSigned(activeRpt.sharpe_ci_low, 3)},{' '}
-                            {formatSigned(activeRpt.sharpe_ci_high, 3)}]
-                          </span>
-                        </div>
-                        <div className="kpi-item">
-                          <span className="kpi-lbl">Sortino</span>
-                          <span>{formatSigned(activeRpt.sortino, 3)}</span>
-                        </div>
-                        <div className="kpi-item">
-                          <span className="kpi-lbl">Max DD</span>
-                          <span className="down">-{formatPrice(activeRpt.max_drawdown, 2)}</span>
-                        </div>
-                        <div className="kpi-item">
-                          <span className="kpi-lbl">Turnover</span>
-                          <span>{formatQty(activeRpt.turnover)} lots</span>
-                        </div>
-                      </div>
-                      <div style={{ height: 180, marginTop: 8, border: '1px solid var(--line)' }}>
-                        <EquityChart values={activeRpt.equity_curve} label="Report equity" />
-                      </div>
-                      <div style={{ marginTop: 12 }}>
-                        <div className="panel-head">
-                          <span>Fee x Latency Sensitivity (Net PnL)</span>
-                        </div>
-                        <table className="term-table">
-                          <thead>
-                            <tr>
-                              <th className="num">Taker Fee (bps)</th>
-                              <th className="num">Latency (ns)</th>
-                              <th className="num">Net PnL</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {activeRpt.sensitivity_grid.map((cell, i) => (
-                              <tr key={i}>
-                                <td className="num">{cell.fee_bps.toFixed(2)}</td>
-                                <td className="num">{formatQty(cell.latency_ns)}</td>
-                                <td className={`num ${cell.net_pnl >= 0 ? 'up' : 'down'}`}>
-                                  {formatSigned(cell.net_pnl)}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </section>
-            </div>
+            <RptView
+              reports={reports}
+              selectedIdx={selectedRptIdx}
+              onSelect={setSelectedRptIdx}
+              rptError={rptError}
+              onDismissError={() => setRptError('')}
+            />
           )}
 
           {view === 'BOOK' && (
-            <div className="mkt-grid">
+            <div className="book-grid">
               <section className="panel">
                 <div className="panel-head">
-                  <span>Manual Order Ticket</span>
+                  <span>
+                    <span className="sec-num">01</span>Manual Order Ticket
+                  </span>
+                  <span className="muted">TRADER #888</span>
                 </div>
-                <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <label className="ctrl-label">Side</label>
-                  <select value={ordSide} onChange={(e) => setOrdSide(Number(e.target.value) as 0 | 1)}>
-                    <option value={0}>Bid (Buy)</option>
-                    <option value={1}>Ask (Sell)</option>
-                  </select>
-                  <label className="ctrl-label">Order Type</label>
-                  <select value={ordType} onChange={(e) => setOrdType(Number(e.target.value))}>
-                    <option value={0}>Limit (GTC)</option>
-                    <option value={1}>Market</option>
-                    <option value={2}>IOC</option>
-                    <option value={3}>FOK</option>
-                    <option value={4}>PostOnly</option>
-                  </select>
-                  <label className="ctrl-label">Price (Ticks)</label>
-                  <input type="number" value={ordPx} onChange={(e) => setOrdPx(Number(e.target.value))} />
-                  <label className="ctrl-label">Qty (Lots)</label>
-                  <input type="number" value={ordQty} onChange={(e) => setOrdQty(Number(e.target.value))} />
-                  <button type="button" className="btn-active" onClick={submitManualOrder}>
-                    SUBMIT ORDER
+                <div className="ticket-form">
+                  <div>
+                    <div className="ctrl-label" style={{ marginBottom: 4 }}>
+                      Side
+                    </div>
+                    <div className="side-toggle">
+                      <button
+                        type="button"
+                        className={`side-btn-bid${ordSide === 0 ? ' is-on' : ''}`}
+                        onClick={() => setOrdSide(0)}
+                      >
+                        BUY (BID)
+                      </button>
+                      <button
+                        type="button"
+                        className={`side-btn-ask${ordSide === 1 ? ' is-on' : ''}`}
+                        onClick={() => setOrdSide(1)}
+                      >
+                        SELL (ASK)
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="ctrl-label" htmlFor="bk-type">
+                      Order Type
+                    </label>
+                    <select
+                      id="bk-type"
+                      value={ordType}
+                      style={{ width: '100%', marginTop: 4 }}
+                      onChange={(e) => setOrdType(Number(e.target.value))}
+                    >
+                      <option value={0}>Limit (GTC)</option>
+                      <option value={1}>Market</option>
+                      <option value={2}>IOC</option>
+                      <option value={3}>FOK</option>
+                      <option value={4}>PostOnly</option>
+                    </select>
+                  </div>
+
+                  <div className="ticket-row-2">
+                    <div>
+                      <label className="ctrl-label" htmlFor="bk-px">
+                        Price (Ticks)
+                      </label>
+                      <input
+                        id="bk-px"
+                        type="number"
+                        step={1}
+                        min={9000}
+                        max={11000}
+                        disabled={ordType === 1}
+                        value={ordPx}
+                        style={{ width: '100%', marginTop: 4 }}
+                        onChange={(e) => setOrdPx(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label className="ctrl-label" htmlFor="bk-qty">
+                        Qty (Lots)
+                      </label>
+                      <input
+                        id="bk-qty"
+                        type="number"
+                        step={1}
+                        min={1}
+                        value={ordQty}
+                        style={{ width: '100%', marginTop: 4 }}
+                        onChange={(e) => setOrdQty(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className={ordSide === 0 ? 'side-btn-bid is-on' : 'side-btn-ask is-on'}
+                    style={{ height: 30 }}
+                    onClick={submitManualOrder}
+                  >
+                    SUBMIT {ordSide === 0 ? 'BID' : 'ASK'} {ordQty}
+                    {ordType === 1 ? ' @ MKT' : ` @ ${ordPx}`}
                   </button>
+
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      type="button"
+                      style={{ flex: 1 }}
+                      onClick={() => bestBid > 0 && setOrdPx(String(bestBid))}
+                      disabled={bestBid <= 0}
+                    >
+                      SET BB ({bestBid || '—'})
+                    </button>
+                    <button
+                      type="button"
+                      style={{ flex: 1 }}
+                      onClick={() => bestAsk > 0 && setOrdPx(String(bestAsk))}
+                      disabled={bestAsk <= 0}
+                    >
+                      SET BA ({bestAsk || '—'})
+                    </button>
+                  </div>
+
+                  <div className="ticket-hint">
+                    <div>
+                      <strong>Risk cap:</strong> ±{maxPos} lots (pos{' '}
+                      <span className={(snap?.pos ?? 0) >= 0 ? 'up' : 'down'}>
+                        {formatSigned(snap?.pos ?? 0, 0)}
+                      </span>
+                      , open +{snap?.open_bid_qty ?? 0} / -{snap?.open_ask_qty ?? 0})
+                    </div>
+                    <div style={{ marginTop: 4 }}>
+                      Click any ladder row to prefill price. Manual orders use TraderId 888 so crossing orders match
+                      resting strategy quotes (TraderId 777) cleanly.
+                    </div>
+                  </div>
                 </div>
               </section>
 
+              <DepthLadder
+                snap={snap}
+                sectionNum="02"
+                title="Live Order Book (Click Px)"
+                onSelectPrice={handleSelectPrice}
+              />
+
               <section className="panel">
                 <div className="panel-head">
-                  <span>Book Snapshot</span>
+                  <span>
+                    <span className="sec-num">03</span>Open Orders ({snap?.open_orders.length ?? 0})
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-xs btn-danger"
+                    onClick={cancelAllManual}
+                    disabled={manualOpenCount === 0}
+                  >
+                    CANCEL ALL MANUAL ({manualOpenCount})
+                  </button>
+                </div>
+                <div className="panel-body">
+                  {(snap?.open_orders ?? []).length === 0 ? (
+                    <div style={{ padding: 12, color: 'var(--text-2)', fontSize: 11 }}>
+                      No resting manual or strategy orders. Submit a passive Limit or PostOnly order to see it rest
+                      and cancel it here.
+                    </div>
+                  ) : (
+                    <table className="term-table">
+                      <thead>
+                        <tr>
+                          <th>ID</th>
+                          <th>Role</th>
+                          <th>Side</th>
+                          <th className="num">Px</th>
+                          <th className="num">Leaves/Orig</th>
+                          <th>Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(snap?.open_orders ?? []).map((o) => (
+                          <tr key={o.id}>
+                            <td>#{o.id}</td>
+                            <td>
+                              <span className={`status-chip ${o.role === 'MANUAL' ? 'is-up' : ''}`}>
+                                {o.role}
+                              </span>
+                            </td>
+                            <td className={o.side === 'BUY' ? 'up' : 'down'}>{o.side}</td>
+                            <td className="num">{formatPrice(o.px)}</td>
+                            <td className="num">
+                              {formatQty(o.leaves_qty)}/{formatQty(o.orig_qty)}
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="btn-xs btn-danger"
+                                onClick={() => cancelOrder(o.id)}
+                              >
+                                CANCEL
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </section>
+
+              <section className="panel" style={{ gridColumn: '1 / -1' }}>
+                <div className="panel-head">
+                  <span>
+                    <span className="sec-num">04</span>Manual &amp; Strategy Blotter
+                  </span>
+                  <span className="muted">HASH {snap?.state_hash ?? '0x0'}</span>
                 </div>
                 <div className="panel-body">
                   <table className="term-table">
                     <thead>
                       <tr>
-                        <th className="num">Qty</th>
-                        <th className="num">Px</th>
+                        <th>Seq</th>
+                        <th>Time</th>
+                        <th>ID</th>
+                        <th>Role</th>
                         <th>Side</th>
+                        <th>Type</th>
+                        <th className="num">Px</th>
+                        <th className="num">Qty</th>
+                        <th>Status</th>
+                        <th>Detail</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {[...(snap?.asks ?? [])].reverse().map(([p, q]) => (
-                        <tr key={`ba-${p}`} className="ask-row">
-                          <td className="num">{formatQty(q)}</td>
-                          <td className="num down">{formatPrice(p)}</td>
-                          <td className="down">S</td>
-                        </tr>
-                      ))}
-                      {(snap?.bids ?? []).map(([p, q]) => (
-                        <tr key={`bb-${p}`} className="bid-row">
-                          <td className="num">{formatQty(q)}</td>
-                          <td className="num up">{formatPrice(p)}</td>
-                          <td className="up">B</td>
+                      {(snap?.blotter ?? []).map((b, i) => (
+                        <tr key={`${b.id}-${b.seq}-${i}`}>
+                          <td className="muted">{b.seq || '—'}</td>
+                          <td className="muted">{formatNsTime(b.ts)}</td>
+                          <td>#{b.id}</td>
+                          <td className="muted">{b.role}</td>
+                          <td className={b.side === 'BUY' ? 'up' : b.side === 'SELL' ? 'down' : ''}>
+                            {b.side}
+                          </td>
+                          <td>{b.type}</td>
+                          <td className="num">{b.px > 0 ? formatPrice(b.px) : '—'}</td>
+                          <td className="num">{b.qty > 0 ? formatQty(b.qty) : '—'}</td>
+                          <td>
+                            <span className={statusChipClass(b.status)}>{b.status}</span>
+                          </td>
+                          <td className="muted">{b.detail}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
-                </div>
-              </section>
-
-              <section className="panel">
-                <div className="panel-head">
-                  <span>Engine Event Log</span>
-                </div>
-                <div className="panel-body" style={{ padding: 8, fontSize: 11 }}>
-                  {(snap?.events ?? []).map((ev, i) => (
-                    <div key={i} style={{ borderBottom: '1px solid var(--line)', padding: '2px 0' }}>
-                      {ev}
-                    </div>
-                  ))}
                 </div>
               </section>
             </div>
           )}
 
           {view === 'ENG' && (
-            <div className="doc-pane">
-              <h2>Matching Engine Architecture (crates/lob)</h2>
-              <p>
-                Single-threaded, zero-allocation price-time priority (FIFO) matching engine compiled to both native
-                x86_64 and WebAssembly (`wasm32-unknown-unknown`, 98.4 KB).
-              </p>
-              <h2>Native Benchmarks (Intel Core i9-12900H, rustc 1.100.1)</h2>
-              <p>
-                Measured via `cargo run --release -p lobsim-cli -- bench` (95,000 ops, 5,000 warmup, 45/40/10/5 mix):
-                10,625,329 msgs/s | p50 = 100 ns | p99 = 200 ns | p99.9 = 300 ns | 56 bytes/OrderNode.
-              </p>
-              <h2>WASM Throughput (Node v24.19.0)</h2>
-              <p>310,540 simulation steps/s (including full JSON snapshot serialization across linear memory).</p>
-            </div>
+            <EngView
+              benchResult={benchResult}
+              benchRunning={benchRunning}
+              onRunBench={runBench}
+              lastStepMs={lastStepMs}
+              lastBatchSteps={lastBatchSteps}
+              wasmBytes={wasmBytes}
+            />
           )}
 
-          {view === 'DOC' && (
-            <div className="doc-pane">
-              <h2>Disclaimers (Simulation Only)</h2>
-              <p>
-                SIMULATION ONLY. LobSim connects to no brokerages, places no real orders, and provides no financial
-                advice. Synthetic order flow uses stationary Poisson arrivals and lognormal sizes and does not capture
-                real intraday volatility clustering or institutional order-splitting autocorrelation.
-              </p>
-              <h2>Keyboard Shortcuts</h2>
-              <p>1-5: Switch views (MKT, RPT, BOOK, ENG, DOC) | / or Ctrl+K: Command bar | ?: Shortcuts | Esc: Close</p>
-            </div>
-          )}
+          {view === 'DOC' && <DocView />}
         </main>
       </div>
 
       {cmdOpen && (
         <div className="overlay-box" role="dialog" aria-label="Command bar">
+          <div style={{ fontSize: 10, color: 'var(--text-1)', marginBottom: 4 }}>
+            COMMAND BAR (Enter to execute, Esc to close)
+          </div>
           <input
             autoFocus
             style={{ width: '100%' }}
-            placeholder="MKT | RPT | BOOK | ENG | DOC | START | PAUSE | RESET | THEME"
+            placeholder="MKT | RPT | BOOK | ENG | DOC | START | PAUSE | STEP | RESET | BENCH | THEME"
             value={cmdText}
             onChange={(e) => setCmdText(e.target.value)}
             onKeyDown={(e) => {
@@ -662,8 +1122,10 @@ export function App() {
 
       {helpOpen && (
         <div className="overlay-box" role="dialog" aria-label="Keyboard shortcuts">
-          <div style={{ marginBottom: 6, color: 'var(--accent)' }}>KEYBOARD SHORTCUTS</div>
-          <div>1-5 : Switch MKT / RPT / BOOK / ENG / DOC</div>
+          <div style={{ marginBottom: 6, color: 'var(--up)', fontWeight: 600 }}>
+            KEYBOARD SHORTCUTS
+          </div>
+          <div>1–5 : Switch MKT / RPT / BOOK / ENG / DOC</div>
           <div>/ or Ctrl+K : Open command bar</div>
           <div>? : Toggle this overlay</div>
           <div>Esc : Close overlay</div>
