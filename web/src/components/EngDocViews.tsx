@@ -478,8 +478,12 @@ cargo run --release -p lobsim-cli -- report mm 42 web/public/reports
 cargo build --release -p lobsim-wasm --target wasm32-unknown-unknown`}
           </div>
           <p style={{ marginTop: 10 }}>
-            <a className="tb-link" href="../">
+            <a className="tb-link" href="https://dhruvkithany.github.io/lab/">
               ← Back to Lab
+            </a>{' '}
+            ·{' '}
+            <a className="tb-link" href="https://dhruvkithany.github.io/lobsim.html">
+              Case Study
             </a>{' '}
             ·{' '}
             <a

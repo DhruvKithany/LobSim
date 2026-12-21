@@ -400,7 +400,7 @@ export function App() {
         <span className="tb-meta">HASH {snap?.state_hash ?? '0x0'}</span>
 
         <div className="tb-right">
-          <a className="tb-link" href="../" title="Back to Lab">
+          <a className="tb-link" href="https://dhruvkithany.github.io/lab/" title="Back to Lab">
             ← LAB
           </a>
           <a
