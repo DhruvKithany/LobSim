@@ -11,8 +11,9 @@
 |                        Browser (GitHub Pages, $0)                 |
 |  React + TypeScript Terminal (web/)                               |
 |   ├── MKT / BOOK  <──postMessage──>  Web Worker (simWorker.ts)    |
-|   │                                    └── lobsim_wasm.wasm (98KB)|
-|   └── RPT / ENG   <──static fetch──  Precomputed CI JSON Reports  |
+|   │                                    └── lobsim_wasm.wasm(114KB)|
+|   ├── RPT         <──static fetch──  Precomputed CI JSON Reports  |
+|   └── ENG / DOC   <──live bench───   Isolated 95k-op WASM bench   |
 +-------------------------------------------------------------------+
                                   ▲
                                   │ shared Rust crates (zero deps)
@@ -20,30 +21,34 @@
 |  crates/lob       Arena + u64-bitmap + intrusive FIFO OrderBook   |
 |                   #![forbid(unsafe_code)], integer-money ABI       |
 |  crates/flow      Seeded Poisson/Lognormal/Pareto + LOBSTER CSV   |
-|  crates/backtest  SIM/REPLAY engine, AS-MM, OFI, TWAP, Bootstrap  |
+|  crates/backtest  In-flight latency queue, risk cap, strategies   |
 |  crates/wasm      C-ABI wasm32-unknown-unknown bindings           |
 |  crates/cli       bench, gen-sample, replay, report, flow-compare |
 |  crates/api       Optional local std::net HTTP API + worker       |
 +-------------------------------------------------------------------+
 ```
 
-## Measured Performance
+## Measured Performance (Native Offline CLI)
 
 Hardware: Intel Core i9-12900H | `rustc 1.100.1` (`--release`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`).
 
-| Target | Throughput | p50 | p99 | p99.9 | Max | Size / Footnote |
+| Run / Target | Throughput | p50 | p99 | p99.9 | Max | Footnote |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| Native `OrderBook` (Arena + Bitmap) | **10,625,329 msgs/s** | 100 ns | 200 ns | 300 ns | 6,000 ns | 56 B/node, 0 heap allocs |
-| Native `ReferenceBook` (`BTreeMap`) | 10,177,953 msgs/s | — | — | — | — | Differential oracle |
-| WASM `lobsim_wasm.wasm` (Node v24.19) | **310,540 steps/s** | — | — | — | — | 98.4 KB binary |
+| Native `OrderBook` (2026-12-20) | **6,896,001 msgs/s** | 100 ns | 200 ns | 300 ns | 9,600 ns | 56 B/node, 0 heap allocs |
+| Native `ReferenceBook` (2026-12-20) | 5,942,142 msgs/s | — | — | — | — | `BTreeMap` oracle (1.16x slower) |
+| Native `OrderBook` (2026-12-01 M2) | 10,625,329 msgs/s | 100 ns | 200 ns | 300 ns | 6,000 ns | Earlier baseline run |
 
-## Sample Backtest Results (`seed = 42`, `N = 4,000` events)
+Browser WASM throughput depends on the client JS engine and sandbox; run the live **95K-op WASM benchmark** inside the `ENG` view to measure directly in your browser.
 
-| Strategy | Net PnL | Sharpe | 95% Stationary Bootstrap CI |
-| :--- | :---: | :---: | :---: |
-| `avellaneda_stoikov_mm` | **+2497.34** | **1.624** | `[0.658, 3.521]` |
-| `ofi_momentum` | -1167.36 | -1.381 | `[-3.448, -0.005]` |
-| `twap_execution` | -155.01 | -0.078 | `[-1.748, 1.815]` |
+## Sample Backtest Results (`seed = 42`, `N = 4,000` events, 15 ms latency queue, ±100 lot risk cap)
+
+| Strategy | Net PnL | Sharpe | 95% Stationary Bootstrap CI | Fill Rate | Markout (+15ev) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `avellaneda_stoikov_mm` | **+1,792.39** | **+0.691** | `[-0.929, +2.733]` | 46.3% | +1.77 tk |
+| `ofi_momentum` | -1,125.87 | -1.414 | `[-3.861, -0.390]` | 95.3% | -2.08 tk |
+| `twap_execution` | -197.01 | -0.133 | `[-2.032, +2.426]` | 100.0% | -0.58 tk |
+
+Each report includes a recomputed 3×3 fee × latency sensitivity matrix (maker bps for PostOnly MM, taker bps for IOC OFI/TWAP, across 1 ms / 15 ms / 60 ms in-flight latency).
 
 ## Quick Start
 
@@ -56,9 +61,12 @@ cargo test --workspace
 # 2. Run native matching engine benchmark
 cargo run --release -p lobsim-cli -- bench
 
-# 3. Build WASM & run the web terminal locally
+# 3. Build WASM, regenerate reports & run the web terminal locally
 cargo build --release -p lobsim-wasm --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/lobsim_wasm.wasm web/public/lobsim_wasm.wasm
+cargo run --release -p lobsim-cli -- report mm 42 web/public/reports
+cargo run --release -p lobsim-cli -- report ofi 42 web/public/reports
+cargo run --release -p lobsim-cli -- report twap 42 web/public/reports
 cd web && npm install && npm run test && npm run dev
 ```
 

@@ -1,4 +1,4 @@
-# Engine Benchmarks (M2)
+# Engine Benchmarks
 
 **Hardware & Toolchain:**
 - CPU: Intel Core i9-12900H (14C / 20T, x86_64)
@@ -6,18 +6,18 @@
 - Profile: `--release` (`lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `opt-level = 3`)
 - Command: `cargo run --release -p lobsim-cli -- bench`
 
-## Results (N = 95,000 measured ops, 5,000 warmup, mix = 45% passive limit / 40% cancel / 10% aggressive IOC / 5% modify)
+## Native Offline Results (N = 95,000 measured ops, 5,000 warmup, mix = 45% passive limit / 40% cancel / 10% aggressive IOC / 5% modify)
 
-| Engine | Throughput (msgs/s) | p50 | p99 | p99.9 | Max | Order Size |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `OrderBook` (Arena + Bitmap) | **10,625,329** | 100 ns | 200 ns | 300 ns | 6,000 ns | 56 bytes |
-| `ReferenceBook` (`BTreeMap`) | 10,177,953 | — | — | — | — | — |
+| Run | Engine | Throughput (msgs/s) | p50 | p99 | p99.9 | Max | Order Size |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 2026-12-20 re-run (local CLI) | `OrderBook` (Arena + Bitmap) | **6,896,001** | 100 ns | 200 ns | 300 ns | 9,600 ns | 56 bytes |
+| 2026-12-20 re-run (local CLI) | `ReferenceBook` (`BTreeMap`) | 5,942,142 | — | — | — | — | — |
+| 2026-12-01 baseline (M2) | `OrderBook` (Arena + Bitmap) | 10,625,329 | 100 ns | 200 ns | 300 ns | 6,000 ns | 56 bytes |
 
-- **Zero Heap Allocations on Hot Path:** Proven via `tests/zero_alloc.rs` (`ALLOC_COUNT == 0` over 5,000 orders/cancels).
-- **Why `ReferenceBook` is close at 200-level depth:** On a tight 50-tick spread with 200 resting orders, the `BTreeMap` fits inside L1/L2 cache (~16 KB); `OrderBook`'s advantage is deterministic zero-allocation worst-case tail latency (`p99 = 200 ns`, `p99.9 = 300 ns`) and zero allocator jitter.
+- **Hash check:** `0x592c4a48b146f694` (deterministic across runs).
+- **Zero Heap Allocations on Hot Path:** Proven via `crates/lob/tests/zero_alloc.rs` (`ALLOC_COUNT == 0` over 5,000 orders/cancels).
+- **Native vs Browser WASM:** The numbers above are **native offline x86_64 CLI** measurements. Use the **RUN BENCHMARK (95K OPS)** button inside the `ENG` view to measure live WASM throughput inside your own browser's Web Worker sandbox (running the same 45/40/10/5 workload on an isolated `OrderBook`).
 
-## WebAssembly (WASM) Benchmark (M5)
+## WebAssembly Binary Footprint
 
-- **Target:** `wasm32-unknown-unknown` (`--release`), `98.4 KB` binary (`lobsim_wasm.wasm`)
-- **Runtime:** Node.js v24.19.0
-- **Result:** `1,000` simulation steps in `3.22 ms` (**310,540 steps/s**), deterministic mid `10001`, hash `0x6473aaa4ec588e59`
+- **Target:** `wasm32-unknown-unknown` (`--release`), `117,175 bytes` (`114.4 KB`, `web/public/lobsim_wasm.wasm`) — includes live simulator, manual order cancel/blotter, risk limits, and isolated benchmark exports.
