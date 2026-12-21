@@ -311,6 +311,7 @@ impl SimInstance {
         }
 
         self.record_events(events);
+        self.refresh_mid();
         let resting = self.book.contains_order(oid);
         if resting {
             self.tracked_order_ids.push(oid);
@@ -378,10 +379,7 @@ impl SimInstance {
             events.clear();
             self.book.process(cmd, &mut events);
             self.record_events(&events);
-
-            if let (Some((b, _)), Some((a, _))) = (self.book.best_bid(), self.book.best_ask()) {
-                self.last_mid = (b.0 + a.0) as f64 * 0.5;
-            }
+            self.refresh_mid();
 
             if self.cursor.is_multiple_of(15) {
                 let ctx = MarketContext {
@@ -419,6 +417,12 @@ impl SimInstance {
         let _ = self.prune_and_open_qty();
     }
 
+    fn refresh_mid(&mut self) {
+        if let (Some((b, _)), Some((a, _))) = (self.book.best_bid(), self.book.best_ask()) {
+            self.last_mid = (b.0 + a.0) as f64 * 0.5;
+        }
+    }
+
     fn cancel_order(&mut self, order_id: u64) {
         let oid = OrderId(order_id);
         let ts_ns = self.last_ts_ns.saturating_add(1_000);
@@ -428,6 +432,7 @@ impl SimInstance {
         self.book
             .process(Command::Cancel { id: oid, ts_ns }, &mut events);
         self.record_events(&events);
+        self.refresh_mid();
         let _ = self.prune_and_open_qty();
 
         if let Some((side, px, _, leaves, trader)) = meta {
