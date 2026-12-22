@@ -16,8 +16,8 @@
 
 - **Hash check:** `0x592c4a48b146f694` (deterministic across runs).
 - **Zero Heap Allocations on Hot Path:** Proven via `crates/lob/tests/zero_alloc.rs` (`ALLOC_COUNT == 0` over 5,000 orders/cancels).
-- **Native vs Browser WASM:** The numbers above are **native offline x86_64 CLI** measurements. Use the **RUN BENCHMARK (95K OPS)** button inside the `ENG` view to measure live WASM throughput inside your own browser's Web Worker sandbox (running the same 45/40/10/5 workload on an isolated `OrderBook`).
+- **Native vs Browser WASM:** The numbers above are **native offline x86_64 CLI** measurements. Use the **RUN BENCHMARK (3×500K)** button inside the `ENG` view to measure live WASM throughput inside your own browser's Web Worker sandbox (25,000 warmup + 3 trials × 500,000 measured ops on the same 45/40/10/5 workload using an isolated `OrderBook`, reporting median and min–max range).
 
 ## WebAssembly Binary Footprint
 
-- **Target:** `wasm32-unknown-unknown` (`--release`), `117,175 bytes` (`114.4 KB`, `web/public/lobsim_wasm.wasm`) — includes live simulator, manual order cancel/blotter, risk limits, and isolated benchmark exports.
+- **Target:** `wasm32-unknown-unknown` (`--release`), `122,514 bytes` (`119.6 KB`, `web/public/lobsim_wasm.wasm`) — includes live simulator, `book_hash` + `state_hash` exports, manual order cancel/blotter lifecycle tracking, risk/quantity caps, `OWN`/`FLOW` event separation, and isolated 3×500K benchmark exports.

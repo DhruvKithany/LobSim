@@ -11,9 +11,9 @@
 |                        Browser (GitHub Pages, $0)                 |
 |  React + TypeScript Terminal (web/)                               |
 |   ├── MKT / BOOK  <──postMessage──>  Web Worker (simWorker.ts)    |
-|   │                                    └── lobsim_wasm.wasm(114KB)|
+|   │                                    └── lobsim_wasm.wasm(120KB)|
 |   ├── RPT         <──static fetch──  Precomputed CI JSON Reports  |
-|   └── ENG / DOC   <──live bench───   Isolated 95k-op WASM bench   |
+|   └── ENG / DOC   <──live bench───   Isolated 3×500K WASM bench   |
 +-------------------------------------------------------------------+
                                   ▲
                                   │ shared Rust crates (zero deps)
@@ -38,17 +38,23 @@ Hardware: Intel Core i9-12900H | `rustc 1.100.1` (`--release`, `lto = "fat"`, `c
 | Native `ReferenceBook` (2026-12-20) | 5,942,142 msgs/s | — | — | — | — | `BTreeMap` oracle (1.16x slower) |
 | Native `OrderBook` (2026-12-01 M2) | 10,625,329 msgs/s | 100 ns | 200 ns | 300 ns | 6,000 ns | Earlier baseline run |
 
-Browser WASM throughput depends on the client JS engine and sandbox; run the live **95K-op WASM benchmark** inside the `ENG` view to measure directly in your browser.
+Browser WASM throughput depends on the client JS engine and sandbox; run the live **3×500K-op WASM benchmark** (25K warmup, median + min/max range) inside the `ENG` view to measure directly in your browser.
 
-## Sample Backtest Results (`seed = 42`, `N = 4,000` events, 15 ms latency queue, ±100 lot risk cap)
+## Sample Backtest Results (`seed = 42`, `N = 4,000` events, 15 ms latency queue, 20-event interval, ±100 lot risk cap, TWAP 60 lots)
 
-| Strategy | Net PnL | Sharpe | 95% Stationary Bootstrap CI | Fill Rate | Markout (+15ev) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `avellaneda_stoikov_mm` | **+1,792.39** | **+0.691** | `[-0.929, +2.733]` | 46.3% | +1.77 tk |
-| `ofi_momentum` | -1,125.87 | -1.414 | `[-3.861, -0.390]` | 95.3% | -2.08 tk |
-| `twap_execution` | -197.01 | -0.133 | `[-2.032, +2.426]` | 100.0% | -0.58 tk |
+| Strategy | Net PnL | Sharpe | 95% Stationary Bootstrap CI | Fill Rate | Markout (+15ev) | Final Pos |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `avellaneda_stoikov_mm` | **+411.68** | **+2.949** | `[+0.908, +5.318]` | 45.3% | +0.71 tk | -3 |
+| `ofi_momentum` | -1,125.87 | -1.414 | `[-3.861, -0.390]` | 95.3% | -2.08 tk | +3 |
+| `twap_execution` | -197.01 | -0.133 | `[-2.032, +2.426]` | 100.0% | -0.58 tk | +60 |
 
-Each report includes a recomputed 3×3 fee × latency sensitivity matrix (maker bps for PostOnly MM, taker bps for IOC OFI/TWAP, across 1 ms / 15 ms / 60 ms in-flight latency).
+Each report includes a recomputed 3×3 fee × latency sensitivity matrix (maker bps for PostOnly MM, taker bps for IOC OFI/TWAP, across 1 ms / 15 ms / 60 ms in-flight latency) and a `state_hash` report fingerprint. `avellaneda_stoikov_mm` cancels and replaces resting quotes on each 20-event cycle.
+
+## Determinism, Validation & Live Terminal Notes
+
+- **`book_hash` vs `state_hash`:** `book_hash` hashes resting price levels and FIFO order state without `next_seq`, so zero-mutation rejects (`RISK_REJECT`, `PostOnlyWouldCross`, `FOK` shortfall) leave `book_hash` unchanged. `state_hash` includes `next_seq` for CLI replay golden verification.
+- **Exact integer bounds:** Manual browser order quantity is capped at `10,000` lots with strict integer string parsing before `BigInt` conversion so values above `Number.MAX_SAFE_INTEGER` (e.g. `9007199254740993`) or `0` are rejected inline instead of silently rounded.
+- **Lifecycle & telemetry:** Blotter rows update in place (`RESTING` → `PARTIAL` / `FILLED` / `CANCELLED`), market orders report execution VWAP (or `MKT` if unfilled), and synthetic `FLOW` self-trade rejections are separated from `STRAT`/`MANUAL` events (`OWN` view by default).
 
 ## Quick Start
 
