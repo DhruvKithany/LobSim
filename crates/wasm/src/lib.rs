@@ -9,16 +9,22 @@ use backtest::strategies::{
 };
 use flow::{generate_synthetic_flow, FlowConfig};
 use lob::{
-    BookConfig, Command, Event, NewOrder, OrderBook, OrderId, OrderType, Price, Qty, Side, TraderId,
+    BookConfig, Command, Event, NewOrder, OrderBook, OrderId, OrderType, Price, Qty, RejectReason,
+    Side, TraderId,
 };
 
 const MAX_POSITION: i64 = 100;
+const MAX_MANUAL_QTY: u64 = 10_000;
+const STRATEGY_INTERVAL: usize = 20;
+const TWAP_TARGET_QTY: i64 = 60;
 const STRAT_TRADER: TraderId = TraderId(777);
 const MANUAL_TRADER: TraderId = TraderId(888);
 const STRAT_ID_BASE: u64 = 10_000_000;
 const MANUAL_ID_BASE: u64 = 50_000_000;
-const MAKER_FEE_RATE: f64 = -0.00002; // -0.2 bps rebate
-const TAKER_FEE_RATE: f64 = 0.00005; // +0.5 bps fee
+const MAKER_FEE_BPS: f64 = -0.2;
+const TAKER_FEE_BPS: f64 = 0.5;
+const MAKER_FEE_RATE: f64 = MAKER_FEE_BPS / 10_000.0; // -0.2 bps rebate
+const TAKER_FEE_RATE: f64 = TAKER_FEE_BPS / 10_000.0; // +0.5 bps fee
 
 #[derive(Clone)]
 struct BlotterEntry {
@@ -27,11 +33,34 @@ struct BlotterEntry {
     id: u64,
     side: &'static str,
     ord_type: &'static str,
-    px: i64,
-    qty: u64,
+    limit_px: i64,
+    exec_notional: i128,
+    orig_qty: u64,
+    filled_qty: u64,
+    cancelled_qty: u64,
     role: &'static str,
     status: &'static str,
     detail: String,
+}
+
+impl BlotterEntry {
+    fn display_px(&self) -> f64 {
+        if self.filled_qty > 0 {
+            self.exec_notional as f64 / self.filled_qty as f64
+        } else if self.ord_type == "MKT" {
+            0.0
+        } else {
+            self.limit_px as f64
+        }
+    }
+}
+
+#[derive(Clone)]
+struct EventRow {
+    seq: u64,
+    owner: &'static str, // "MANUAL" | "STRAT" | "FLOW"
+    kind: &'static str,  // "ACK" | "CXL" | "REJECT" | "RISK" | "STP"
+    msg: String,
 }
 
 fn order_type_label(ot: OrderType) -> &'static str {
@@ -49,6 +78,16 @@ fn side_label(s: Side) -> &'static str {
         "BUY"
     } else {
         "SELL"
+    }
+}
+
+fn owner_of_id(id: u64) -> &'static str {
+    if id >= MANUAL_ID_BASE {
+        "MANUAL"
+    } else if id >= STRAT_ID_BASE {
+        "STRAT"
+    } else {
+        "FLOW"
     }
 }
 
@@ -70,6 +109,9 @@ struct SimInstance {
     book: OrderBook,
     flow: Vec<Command>,
     cursor: usize,
+    total_steps: u64,
+    flow_id_offset: u64,
+    ts_offset: u64,
     seed: u64,
     strat_id: u32,
     param_a_eff: f64,
@@ -81,16 +123,21 @@ struct SimInstance {
     cash: i128,
     fees: f64,
     ofi: i64,
-    last_mid: f64,
+    last_mark_mid: f64,
     last_ts_ns: u64,
     next_strat_id: u64,
     next_manual_id: u64,
     risk_rejects: u64,
+    exchange_rejects: u64,
+    stp_rejects: u64,
+    flow_stp_rejects: u64,
+    flow_other_rejects: u64,
     stale_cancels_skipped: u64,
     tracked_order_ids: Vec<OrderId>,
     equity_curve: Vec<f64>,
+    equity_cursors: Vec<u64>,
     recent_trades: Vec<(u64, i64, u64, char)>,
-    recent_events: Vec<String>,
+    recent_events: Vec<EventRow>,
     blotter: Vec<BlotterEntry>,
 }
 
@@ -127,7 +174,7 @@ impl SimInstance {
             ..OfiMomentumStrategy::default()
         };
         let twap = TwapStrategy::new(
-            100,
+            TWAP_TARGET_QTY,
             if strat_id == 2 { param_a_eff as u64 } else { 5 },
             if strat_id == 2 {
                 (param_b_eff as u64) * 1_000_000
@@ -140,6 +187,9 @@ impl SimInstance {
             book: OrderBook::new(BookConfig::default()),
             flow,
             cursor: 0,
+            total_steps: 0,
+            flow_id_offset: 0,
+            ts_offset: 0,
             seed,
             strat_id,
             param_a_eff,
@@ -151,31 +201,131 @@ impl SimInstance {
             cash: 0,
             fees: 0.0,
             ofi: 0,
-            last_mid: 10_000.0,
+            last_mark_mid: 10_000.0,
             last_ts_ns: 1_000_000,
             next_strat_id: STRAT_ID_BASE,
             next_manual_id: MANUAL_ID_BASE,
             risk_rejects: 0,
+            exchange_rejects: 0,
+            stp_rejects: 0,
+            flow_stp_rejects: 0,
+            flow_other_rejects: 0,
             stale_cancels_skipped: 0,
             tracked_order_ids: Vec::new(),
             equity_curve: vec![0.0],
+            equity_cursors: vec![0],
             recent_trades: Vec::new(),
             recent_events: Vec::new(),
             blotter: Vec::new(),
         }
     }
 
-    fn push_event(&mut self, line: String) {
-        self.recent_events.push(line);
-        if self.recent_events.len() > 60 {
+    fn current_two_sided_mid(&self) -> Option<f64> {
+        match (self.book.best_bid(), self.book.best_ask()) {
+            (Some((b, _)), Some((a, _))) => Some((b.0 + a.0) as f64 * 0.5),
+            _ => None,
+        }
+    }
+
+    fn refresh_mid(&mut self) {
+        if let Some(m) = self.current_two_sided_mid() {
+            self.last_mark_mid = m;
+        }
+    }
+
+    fn current_equity(&self) -> f64 {
+        (self.cash as f64) + (self.pos as f64) * self.last_mark_mid - self.fees
+    }
+
+    fn push_equity_point(&mut self) {
+        let eq = self.current_equity();
+        if self.equity_cursors.last().copied() == Some(self.total_steps) {
+            if let Some(last) = self.equity_curve.last_mut() {
+                *last = eq;
+            }
+            return;
+        }
+        self.equity_curve.push(eq);
+        self.equity_cursors.push(self.total_steps);
+        if self.equity_curve.len() > 240 {
+            self.equity_curve.remove(0);
+            self.equity_cursors.remove(0);
+        }
+    }
+
+    fn push_event(&mut self, row: EventRow) {
+        self.recent_events.push(row);
+        if self.recent_events.len() > 80 {
             self.recent_events.remove(0);
         }
     }
 
     fn push_blotter(&mut self, entry: BlotterEntry) {
         self.blotter.push(entry);
-        if self.blotter.len() > 60 {
+        if self.blotter.len() > 80 {
             self.blotter.remove(0);
+        }
+    }
+
+    fn update_blotter_fill(&mut self, id: u64, price: Price, qty: Qty, ts_ns: u64) {
+        let still_resting = self.book.contains_order(OrderId(id));
+        if let Some(entry) = self.blotter.iter_mut().rev().find(|e| e.id == id) {
+            entry.filled_qty = entry.filled_qty.saturating_add(qty.0);
+            entry.exec_notional += i128::from(price.0) * i128::from(qty.0);
+            entry.ts_ns = entry.ts_ns.max(ts_ns);
+            if still_resting {
+                let leaves = entry.orig_qty.saturating_sub(entry.filled_qty);
+                entry.status = "PARTIAL";
+                entry.detail = format!(
+                    "Filled {}/{}, {} resting",
+                    entry.filled_qty, entry.orig_qty, leaves
+                );
+            } else if entry.filled_qty >= entry.orig_qty {
+                entry.status = "FILLED";
+                entry.detail = format!("Filled {}/{} lots", entry.filled_qty, entry.orig_qty);
+            } else {
+                let rem = entry.orig_qty.saturating_sub(entry.filled_qty);
+                entry.status = "PARTIAL";
+                entry.detail = format!(
+                    "Filled {}/{}, {} cancelled",
+                    entry.filled_qty, entry.orig_qty, rem
+                );
+            }
+        }
+    }
+
+    fn update_blotter_cancel(
+        &mut self,
+        id: u64,
+        cancelled_qty: u64,
+        ts_ns: u64,
+        reason: Option<&str>,
+    ) {
+        if let Some(entry) = self.blotter.iter_mut().rev().find(|e| e.id == id) {
+            entry.cancelled_qty = entry.cancelled_qty.saturating_add(cancelled_qty);
+            entry.ts_ns = entry.ts_ns.max(ts_ns);
+            if entry.filled_qty > 0 && entry.filled_qty < entry.orig_qty {
+                entry.status = "PARTIAL";
+                entry.detail = match reason {
+                    Some(r) => format!(
+                        "Filled {}/{}, {} cancelled ({r})",
+                        entry.filled_qty, entry.orig_qty, entry.cancelled_qty
+                    ),
+                    None => format!(
+                        "Filled {}/{}, {} cancelled",
+                        entry.filled_qty, entry.orig_qty, entry.cancelled_qty
+                    ),
+                };
+            } else if entry.filled_qty >= entry.orig_qty {
+                entry.status = "FILLED";
+                entry.detail = format!("Filled {}/{} lots", entry.filled_qty, entry.orig_qty);
+            } else {
+                entry.status = "CANCELLED";
+                entry.detail = match reason {
+                    Some(r) => format!("Cancelled {} lots ({r})", entry.cancelled_qty),
+                    None => format!("Cancelled {}/{} lots", entry.cancelled_qty, entry.orig_qty),
+                };
+            }
         }
     }
 
@@ -198,11 +348,12 @@ impl SimInstance {
         (open_bid, open_ask)
     }
 
-    fn check_risk(&mut self, side: Side, qty: u64, ord_type: OrderType) -> Result<(), String> {
-        // PostOnly/Limit orders can rest; Market/IOC/FOK execute immediately against open capacity.
-        let _ = ord_type;
+    fn check_risk(&mut self, side: Side, qty: u64) -> Result<(), String> {
         if qty == 0 {
             return Err("quantity must be > 0".to_string());
+        }
+        if qty > MAX_MANUAL_QTY {
+            return Err(format!("quantity exceeds safe cap ({MAX_MANUAL_QTY} lots)"));
         }
         let (open_bid, open_ask) = self.prune_and_open_qty();
         let q = i64::try_from(qty).unwrap_or(i64::MAX / 2);
@@ -227,6 +378,28 @@ impl SimInstance {
             }
         }
         Ok(())
+    }
+
+    fn cancel_stale_strat_quotes(&mut self, ts_ns: u64, events: &mut Vec<Event>) {
+        let stale: Vec<OrderId> = self
+            .tracked_order_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                id.0 >= STRAT_ID_BASE && id.0 < MANUAL_ID_BASE && self.book.contains_order(*id)
+            })
+            .collect();
+        for oid in stale {
+            let meta = self.book.active_order_by_id(oid);
+            events.clear();
+            self.book
+                .process(Command::Cancel { id: oid, ts_ns }, events);
+            self.record_events(events);
+            if let Some((_, _, _, leaves, _)) = meta {
+                self.update_blotter_cancel(oid.0, leaves.0, ts_ns, Some("requote"));
+            }
+        }
+        let _ = self.prune_and_open_qty();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -257,23 +430,35 @@ impl SimInstance {
         };
         let oid = OrderId(oid_val);
 
-        if let Err(reason) = self.check_risk(side, qty.0, order_type) {
+        if let Err(reason) = self.check_risk(side, qty.0) {
             self.risk_rejects += 1;
-            self.push_event(format!(
-                "RISK REJECT [{role}] #{} {} {}@{}: {reason}",
-                oid.0,
-                side_label(side),
-                qty.0,
-                price.0
-            ));
+            self.push_event(EventRow {
+                seq: 0,
+                owner: role,
+                kind: "RISK",
+                msg: format!(
+                    "#{} {} {}@{}: {reason}",
+                    oid.0,
+                    side_label(side),
+                    qty.0,
+                    price.0
+                ),
+            });
             self.push_blotter(BlotterEntry {
                 seq: 0,
                 ts_ns,
                 id: oid.0,
                 side: side_label(side),
                 ord_type: order_type_label(order_type),
-                px: price.0,
-                qty: qty.0,
+                limit_px: if order_type == OrderType::Market {
+                    0
+                } else {
+                    price.0
+                },
+                exec_notional: 0,
+                orig_qty: qty.0,
+                filled_qty: 0,
+                cancelled_qty: 0,
                 role,
                 status: "RISK_REJECT",
                 detail: reason,
@@ -295,38 +480,82 @@ impl SimInstance {
             events,
         );
 
-        let mut had_fill = false;
-        let mut rejected_msg: Option<String> = None;
+        let mut filled_qty = 0u64;
+        let mut exec_notional = 0i128;
+        let mut cancelled_qty = 0u64;
+        let mut rejected_reason: Option<RejectReason> = None;
         let mut ack_seq = 0u64;
         for &ev in events.iter() {
             match ev {
                 Event::Ack { seq, .. } => ack_seq = seq.0,
-                Event::Fill { order_id, .. } if order_id == oid => had_fill = true,
+                Event::Fill {
+                    order_id,
+                    price: fpx,
+                    qty: fqty,
+                    ..
+                } if order_id == oid => {
+                    filled_qty = filled_qty.saturating_add(fqty.0);
+                    exec_notional += i128::from(fpx.0) * i128::from(fqty.0);
+                }
+                Event::CancelAck {
+                    id,
+                    cancelled_qty: cq,
+                    ..
+                } if id == oid => {
+                    cancelled_qty = cancelled_qty.saturating_add(cq.0);
+                }
                 Event::Reject { seq, reason, .. } => {
                     ack_seq = seq.0;
-                    rejected_msg = Some(reason.to_string());
+                    rejected_reason = Some(reason);
                 }
                 _ => {}
             }
         }
 
-        self.record_events(events);
-        self.refresh_mid();
+        // Push blotter entry before record_events updates any resting maker order that we hit.
         let resting = self.book.contains_order(oid);
         if resting {
             self.tracked_order_ids.push(oid);
         }
 
-        let (status, detail) = if let Some(msg) = rejected_msg {
-            ("REJECT", msg)
-        } else if resting && had_fill {
-            ("PARTIAL", "Partially filled, remainder resting".to_string())
+        let (status, detail) = if let Some(reason) = rejected_reason {
+            if reason == RejectReason::SelfTradePrevented {
+                self.stp_rejects += 1;
+                (
+                    "REJECT",
+                    "Self-trade prevented (cancel-newest); rests/cancels same trader".to_string(),
+                )
+            } else {
+                self.exchange_rejects += 1;
+                ("REJECT", reason.to_string())
+            }
+        } else if resting && filled_qty > 0 {
+            let leaves = qty.0.saturating_sub(filled_qty);
+            (
+                "PARTIAL",
+                format!("Filled {filled_qty}/{}, {leaves} resting", qty.0),
+            )
         } else if resting {
-            ("RESTING", "Resting on book".to_string())
-        } else if had_fill {
-            ("FILLED", "Filled completely".to_string())
+            ("RESTING", format!("Resting on book ({} lots)", qty.0))
+        } else if filled_qty >= qty.0 {
+            ("FILLED", format!("Filled {filled_qty}/{} lots", qty.0))
+        } else if filled_qty > 0 {
+            let rem = if cancelled_qty > 0 {
+                cancelled_qty
+            } else {
+                qty.0.saturating_sub(filled_qty)
+            };
+            (
+                "PARTIAL",
+                format!("Filled {filled_qty}/{}, {rem} cancelled", qty.0),
+            )
         } else {
-            ("CANCELLED", "Unfilled remainder cancelled".to_string())
+            let rem = if cancelled_qty > 0 {
+                cancelled_qty
+            } else {
+                qty.0
+            };
+            ("CANCELLED", format!("No fill; {rem} cancelled"))
         };
 
         self.push_blotter(BlotterEntry {
@@ -335,12 +564,47 @@ impl SimInstance {
             id: oid.0,
             side: side_label(side),
             ord_type: order_type_label(order_type),
-            px: price.0,
-            qty: qty.0,
+            limit_px: if order_type == OrderType::Market {
+                0
+            } else {
+                price.0
+            },
+            exec_notional,
+            orig_qty: qty.0,
+            filled_qty,
+            cancelled_qty,
             role,
             status,
             detail,
         });
+
+        self.record_events(events);
+        self.refresh_mid();
+    }
+
+    fn remap_flow_cmd(&self, cmd: Command) -> Command {
+        match cmd {
+            Command::New(mut o) => {
+                o.id = OrderId(o.id.0 + self.flow_id_offset);
+                o.ts_ns = o.ts_ns.saturating_add(self.ts_offset);
+                Command::New(o)
+            }
+            Command::Cancel { id, ts_ns } => Command::Cancel {
+                id: OrderId(id.0 + self.flow_id_offset),
+                ts_ns: ts_ns.saturating_add(self.ts_offset),
+            },
+            Command::Modify {
+                id,
+                new_price,
+                new_qty,
+                ts_ns,
+            } => Command::Modify {
+                id: OrderId(id.0 + self.flow_id_offset),
+                new_price,
+                new_qty,
+                ts_ns: ts_ns.saturating_add(self.ts_offset),
+            },
+        }
     }
 
     fn step(&mut self, n_steps: u32) {
@@ -349,12 +613,13 @@ impl SimInstance {
         for _ in 0..n_steps {
             if self.cursor >= self.flow.len() {
                 self.cursor = 0;
+                self.flow_id_offset = self.flow_id_offset.saturating_add(200_000);
+                self.ts_offset = self.last_ts_ns.saturating_add(1_000);
             }
-            let cmd = self.flow[self.cursor];
+            let cmd = self.remap_flow_cmd(self.flow[self.cursor]);
             self.cursor += 1;
+            self.total_steps += 1;
 
-            // Synthetic flow is open-loop: if a resting order was already filled by aggressive flow
-            // or a strategy IOC (OFI/TWAP), skip its scheduled cancel instead of emitting noise.
             if let Command::Cancel { id, ts_ns } = cmd {
                 self.last_ts_ns = self.last_ts_ns.max(ts_ns);
                 if !self.book.contains_order(id) {
@@ -381,12 +646,15 @@ impl SimInstance {
             self.record_events(&events);
             self.refresh_mid();
 
-            if self.cursor.is_multiple_of(15) {
+            if self.total_steps.is_multiple_of(STRATEGY_INTERVAL as u64) {
+                if self.strat_id == 0 {
+                    self.cancel_stale_strat_quotes(cmd_ts, &mut events);
+                }
                 let ctx = MarketContext {
                     ts_ns: cmd_ts,
                     best_bid: self.book.best_bid(),
                     best_ask: self.book.best_ask(),
-                    mid_ticks: self.last_mid,
+                    mid_ticks: self.last_mark_mid,
                     position: self.pos,
                     order_flow_imbalance: self.ofi,
                 };
@@ -407,19 +675,12 @@ impl SimInstance {
                         &mut events,
                     );
                 }
-                let eq = (self.cash as f64) + (self.pos as f64) * self.last_mid - self.fees;
-                self.equity_curve.push(eq);
-                if self.equity_curve.len() > 240 {
-                    self.equity_curve.remove(0);
-                }
+                self.push_equity_point();
             }
         }
         let _ = self.prune_and_open_qty();
-    }
-
-    fn refresh_mid(&mut self) {
-        if let (Some((b, _)), Some((a, _))) = (self.book.best_bid(), self.book.best_ask()) {
-            self.last_mid = (b.0 + a.0) as f64 * 0.5;
+        if n_steps > 0 {
+            self.push_equity_point();
         }
     }
 
@@ -435,40 +696,21 @@ impl SimInstance {
         self.refresh_mid();
         let _ = self.prune_and_open_qty();
 
-        if let Some((side, px, _, leaves, trader)) = meta {
-            let role = if trader == MANUAL_TRADER {
-                "MANUAL"
-            } else {
-                "STRAT"
-            };
-            let seq = events
-                .iter()
-                .find_map(|ev| match ev {
-                    Event::CancelAck { seq, .. } => Some(seq.0),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            self.push_blotter(BlotterEntry {
-                seq,
-                ts_ns,
-                id: order_id,
-                side: side_label(side),
-                ord_type: "CXL",
-                px: px.0,
-                qty: leaves.0,
-                role,
-                status: "CANCELLED",
-                detail: format!("Cancelled {leaves:?} lots resting"),
-            });
+        if let Some((_, _, _, leaves, _)) = meta {
+            self.update_blotter_cancel(order_id, leaves.0, ts_ns, None);
         } else {
+            self.exchange_rejects += 1;
             self.push_blotter(BlotterEntry {
                 seq: 0,
                 ts_ns,
                 id: order_id,
                 side: "—",
                 ord_type: "CXL",
-                px: 0,
-                qty: 0,
+                limit_px: 0,
+                exec_notional: 0,
+                orig_qty: 0,
+                filled_qty: 0,
+                cancelled_qty: 0,
                 role: "MANUAL",
                 status: "REJECT",
                 detail: "Order not found (already filled or cancelled)".to_string(),
@@ -511,9 +753,9 @@ impl SimInstance {
                     }
                     let is_maker = maker_id.0 >= STRAT_ID_BASE;
                     let is_taker = taker_id.0 >= STRAT_ID_BASE;
-                    // Handle both legs independently if manual order matches a strategy order!
                     if is_maker {
                         self.apply_fill(aggressor_side.opposite(), price, qty, true);
+                        self.update_blotter_fill(maker_id.0, price, qty, ts_ns);
                     }
                     if is_taker {
                         self.apply_fill(aggressor_side, price, qty, false);
@@ -522,22 +764,34 @@ impl SimInstance {
                 Event::Reject {
                     seq, id, reason, ..
                 } => {
-                    let tag = if id.0 >= MANUAL_ID_BASE {
-                        " [MANUAL]"
-                    } else if id.0 >= STRAT_ID_BASE {
-                        " [STRAT]"
+                    let owner = owner_of_id(id.0);
+                    if owner == "FLOW" {
+                        if reason == RejectReason::SelfTradePrevented {
+                            self.flow_stp_rejects += 1;
+                        } else {
+                            self.flow_other_rejects += 1;
+                        }
                     } else {
-                        ""
-                    };
-                    self.push_event(format!("Seq {} REJECT{tag} #{}: {reason}", seq.0, id.0));
+                        let kind = if reason == RejectReason::SelfTradePrevented {
+                            "STP"
+                        } else {
+                            "REJECT"
+                        };
+                        self.push_event(EventRow {
+                            seq: seq.0,
+                            owner,
+                            kind,
+                            msg: format!("#{}: {reason}", id.0),
+                        });
+                    }
                 }
                 Event::Ack { seq, id, .. } if id.0 >= STRAT_ID_BASE => {
-                    let tag = if id.0 >= MANUAL_ID_BASE {
-                        " [MANUAL]"
-                    } else {
-                        " [STRAT]"
-                    };
-                    self.push_event(format!("Seq {} ACK{tag} #{}", seq.0, id.0));
+                    self.push_event(EventRow {
+                        seq: seq.0,
+                        owner: owner_of_id(id.0),
+                        kind: "ACK",
+                        msg: format!("#{}", id.0),
+                    });
                 }
                 Event::CancelAck {
                     seq,
@@ -545,15 +799,12 @@ impl SimInstance {
                     cancelled_qty,
                     ..
                 } if id.0 >= STRAT_ID_BASE => {
-                    let tag = if id.0 >= MANUAL_ID_BASE {
-                        " [MANUAL]"
-                    } else {
-                        " [STRAT]"
-                    };
-                    self.push_event(format!(
-                        "Seq {} CXL{tag} #{} ({} lots)",
-                        seq.0, id.0, cancelled_qty.0
-                    ));
+                    self.push_event(EventRow {
+                        seq: seq.0,
+                        owner: owner_of_id(id.0),
+                        kind: "CXL",
+                        msg: format!("#{} ({} lots)", id.0, cancelled_qty.0),
+                    });
                 }
                 _ => {}
             }
@@ -622,22 +873,40 @@ impl SimInstance {
         }
         open_orders_json.push(']');
 
-        let eq = (self.cash as f64) + (self.pos as f64) * self.last_mid - self.fees;
+        let mid_opt = self.current_two_sided_mid();
+        let mid_json = match mid_opt {
+            Some(m) => format!("{m:.2}"),
+            None => "null".to_string(),
+        };
+        let eq = self.current_equity();
         let mut out = String::from("{");
         let _ = write!(
             out,
-            "\"cursor\":{},\"active_orders\":{},\"state_hash\":\"0x{:016x}\",\"mid\":{:.2},\"pos\":{},\"max_position\":{},\"open_bid_qty\":{},\"open_ask_qty\":{},\"equity\":{:.2},\"fees\":{:.2},\"risk_rejects\":{},\"stale_cancels_skipped\":{},\"bid_levels_total\":{},\"ask_levels_total\":{},\"total_bid_qty\":{},\"total_ask_qty\":{},\"seed\":{},\"strat_id\":{},\"param_a\":{:.4},\"param_b\":{:.4}",
+            "\"cursor\":{},\"total_steps\":{},\"last_seq\":{},\"active_orders\":{},\"state_hash\":\"0x{:016x}\",\"book_hash\":\"0x{:016x}\",\"mid\":{},\"two_sided\":{},\"pos\":{},\"max_position\":{},\"max_manual_qty\":{},\"strategy_interval\":{},\"twap_target\":{},\"maker_fee_bps\":{:.2},\"taker_fee_bps\":{:.2},\"open_bid_qty\":{},\"open_ask_qty\":{},\"equity\":{:.2},\"fees\":{:.2},\"risk_rejects\":{},\"exchange_rejects\":{},\"stp_rejects\":{},\"flow_stp_rejects\":{},\"flow_other_rejects\":{},\"stale_cancels_skipped\":{},\"bid_levels_total\":{},\"ask_levels_total\":{},\"total_bid_qty\":{},\"total_ask_qty\":{},\"seed\":{},\"strat_id\":{},\"param_a\":{:.4},\"param_b\":{:.4}",
             self.cursor,
+            self.total_steps,
+            self.book.last_seq_no(),
             self.book.active_orders(),
             self.book.state_hash(),
-            self.last_mid,
+            self.book.book_hash(),
+            mid_json,
+            mid_opt.is_some(),
             self.pos,
             MAX_POSITION,
+            MAX_MANUAL_QTY,
+            STRATEGY_INTERVAL,
+            TWAP_TARGET_QTY,
+            MAKER_FEE_BPS,
+            TAKER_FEE_BPS,
             open_bid_qty,
             open_ask_qty,
             eq,
             self.fees,
             self.risk_rejects,
+            self.exchange_rejects,
+            self.stp_rejects,
+            self.flow_stp_rejects,
+            self.flow_other_rejects,
             self.stale_cancels_skipped,
             bid_levels_total,
             ask_levels_total,
@@ -696,12 +965,27 @@ impl SimInstance {
                 }
             );
         }
+        out.push_str("],\"equity_cursors\":[");
+        for (i, c) in self.equity_cursors.iter().enumerate() {
+            let _ = write!(
+                out,
+                "{c}{}",
+                if i + 1 < self.equity_cursors.len() {
+                    ","
+                } else {
+                    ""
+                }
+            );
+        }
         out.push_str("],\"events\":[");
         for (i, ev) in self.recent_events.iter().rev().enumerate() {
             let _ = write!(
                 out,
-                "\"{}\"{}",
-                esc_json(ev),
+                "{{\"seq\":{},\"owner\":\"{}\",\"kind\":\"{}\",\"msg\":\"{}\"}}{}",
+                ev.seq,
+                ev.owner,
+                ev.kind,
+                esc_json(&ev.msg),
                 if i + 1 < self.recent_events.len() {
                     ","
                 } else {
@@ -715,14 +999,15 @@ impl SimInstance {
         for (i, b) in self.blotter.iter().rev().enumerate() {
             let _ = write!(
                 out,
-                "{{\"seq\":{},\"ts\":{},\"id\":{},\"side\":\"{}\",\"type\":\"{}\",\"px\":{},\"qty\":{},\"role\":\"{}\",\"status\":\"{}\",\"detail\":\"{}\"}}{}",
+                "{{\"seq\":{},\"ts\":{},\"id\":{},\"side\":\"{}\",\"type\":\"{}\",\"px\":{:.2},\"qty\":{},\"filled_qty\":{},\"role\":\"{}\",\"status\":\"{}\",\"detail\":\"{}\"}}{}",
                 b.seq,
                 b.ts_ns,
                 b.id,
                 b.side,
                 b.ord_type,
-                b.px,
-                b.qty,
+                b.display_px(),
+                b.orig_qty,
+                b.filled_qty,
                 b.role,
                 b.status,
                 esc_json(&b.detail),
@@ -907,12 +1192,12 @@ pub extern "C" fn sim_cancel_all_manual() -> u32 {
     store_out(json)
 }
 
-/// Prepare a deterministic 45/40/10/5 benchmark workload with 5,000 warmup ops applied.
+/// Prepare a deterministic 45/40/10/5 benchmark workload with 25,000 warmup ops applied.
 /// Returns the number of measured ops ready for `sim_bench_run_slice`.
 #[no_mangle]
 pub extern "C" fn sim_bench_prepare(n_measured: u32) -> u32 {
-    let warmup = 5_000usize;
-    let total = warmup + (n_measured as usize).clamp(1_000, 200_000);
+    let warmup = 25_000usize;
+    let total = warmup + (n_measured as usize).clamp(10_000, 1_000_000);
     let cmds = generate_bench_workload(total, 0x1234_5678_9ABC_DEF0);
     let cfg = BookConfig {
         min_price: Price(9_500),
@@ -934,8 +1219,6 @@ pub extern "C" fn sim_bench_prepare(n_measured: u32) -> u32 {
     count
 }
 
-/// Execute `[start, start + count)` measured ops from the prepared benchmark workload.
-/// Returns 0 on failure or non-zero low bits of the book state hash (prevents dead-code elision).
 #[no_mangle]
 pub extern "C" fn sim_bench_run_slice(start: u32, count: u32) -> u64 {
     let mut guard = BENCH_STATE.lock().expect("bench lock");

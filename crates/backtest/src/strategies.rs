@@ -53,14 +53,20 @@ impl Strategy for MarketMakerStrategy {
     fn on_tick(&mut self, ctx: &MarketContext) -> Vec<StrategyOrder> {
         let mut out = Vec::with_capacity(2);
         let reservation = ctx.mid_ticks - (ctx.position as f64) * self.inventory_skew;
-        let bid_px = (reservation - self.base_half_spread).floor() as i64;
-        let ask_px = (reservation + self.base_half_spread).ceil() as i64;
+        let raw_bid = (reservation - self.base_half_spread).floor() as i64;
+        let raw_ask = (reservation + self.base_half_spread).ceil() as i64;
+        // Guard PostOnly quotes passively at the inside touch so heavy inventory skew
+        // pulls the accumulating side back without spamming PostOnlyWouldCross rejects.
+        let max_bid = ctx.best_ask.map_or(10_999, |(a, _)| a.0 - 1);
+        let min_ask = ctx.best_bid.map_or(9_001, |(b, _)| b.0 + 1);
+        let bid_px = raw_bid.min(max_bid).clamp(9_001, 10_999);
+        let ask_px = raw_ask.max(min_ask).clamp(9_001, 10_999);
         if bid_px < ask_px {
             if ctx.position < self.max_pos {
                 out.push(StrategyOrder {
                     side: Side::Bid,
                     order_type: OrderType::PostOnly,
-                    price: Price(bid_px.clamp(9_001, 10_999)),
+                    price: Price(bid_px),
                     qty: Qty(self.quote_qty),
                 });
             }
@@ -68,7 +74,7 @@ impl Strategy for MarketMakerStrategy {
                 out.push(StrategyOrder {
                     side: Side::Ask,
                     order_type: OrderType::PostOnly,
-                    price: Price(ask_px.clamp(9_001, 10_999)),
+                    price: Price(ask_px),
                     qty: Qty(self.quote_qty),
                 });
             }

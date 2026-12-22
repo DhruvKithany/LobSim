@@ -642,6 +642,26 @@ fn run_backtest_core<S: Strategy>(
         }
 
         if idx % cfg.strategy_interval == 0 {
+            // Cancel stale resting quotes on market maker requote cycles to avoid quote pileup.
+            if strategy.name() == "avellaneda_stoikov_mm" && !tracked_ids.is_empty() {
+                let stale: Vec<OrderId> = tracked_ids
+                    .iter()
+                    .copied()
+                    .filter(|&oid| book.contains_order(oid))
+                    .collect();
+                for oid in stale {
+                    events.clear();
+                    book.process(
+                        Command::Cancel {
+                            id: oid,
+                            ts_ns: cmd_ts,
+                        },
+                        &mut events,
+                    );
+                }
+                tracked_ids.clear();
+            }
+
             let ctx = MarketContext {
                 ts_ns: cmd_ts,
                 best_bid: book.best_bid(),

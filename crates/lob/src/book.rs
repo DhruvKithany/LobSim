@@ -799,15 +799,34 @@ impl OrderBook {
         }
     }
 
-    /// Deterministic FNV-1a hash of the entire resting book state (levels + FIFO order).
+    /// Last assigned monotonic sequence number (0 before any event).
+    #[must_use]
+    pub fn last_seq_no(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
+    /// Deterministic FNV-1a hash of the resting book state PLUS `next_seq`.
     #[must_use]
     pub fn state_hash(&self) -> u64 {
+        self.hash_inner(true)
+    }
+
+    /// Deterministic FNV-1a hash of ONLY the resting book (levels + FIFO order),
+    /// excluding `next_seq` so zero-mutation rejects leave `book_hash` unchanged.
+    #[must_use]
+    pub fn book_hash(&self) -> u64 {
+        self.hash_inner(false)
+    }
+
+    fn hash_inner(&self, include_seq: bool) -> u64 {
         let mut h: u64 = 0xCBF2_9CE4_8422_2325;
         let mut mix = |val: u64| {
             h ^= val;
             h = h.wrapping_mul(0x0100_0000_01B3);
         };
-        mix(self.next_seq);
+        if include_seq {
+            mix(self.next_seq);
+        }
         for side in [Side::Bid, Side::Ask] {
             let ladder = if side == Side::Bid {
                 &self.bids
