@@ -11,6 +11,16 @@ interface RptViewProps {
   onDismissError: () => void;
 }
 
+function sensitivityNote(strategy: string): string {
+  if (strategy === 'ofi_momentum') {
+    return 'Taker bps reduces net PnL linearly. Higher wire latency (1→60 ms) slightly improves net PnL on this mean-reverting synthetic seed because delayed IOCs chase fewer transient spikes (note negative +15ev markout).';
+  }
+  if (strategy === 'twap_execution') {
+    return 'Fee deltas scale almost additively (~30 ticks per 0.5 bps on a fixed 60-lot target at ~10,000 px) because every fee cell executes the same 60 lots; latency shifts individual slice fill prices.';
+  }
+  return 'Higher maker bps hurts linearly across executed volume; higher wire latency (1→60 ms) delays cancel/replace requotes and degrades queue position and markout.';
+}
+
 export function RptView({ reports, selectedIdx, onSelect, rptError, onDismissError }: RptViewProps) {
   const activeRpt = reports[selectedIdx] ?? null;
 
@@ -30,6 +40,8 @@ export function RptView({ reports, selectedIdx, onSelect, rptError, onDismissErr
     }
     return { fees, lats, map, maxAbs };
   }, [activeRpt]);
+
+  const shownFills = activeRpt ? Math.min(60, activeRpt.fills.length) : 0;
 
   return (
     <div className="rpt-grid">
@@ -91,13 +103,11 @@ export function RptView({ reports, selectedIdx, onSelect, rptError, onDismissErr
               })}
             </tbody>
           </table>
-          <div style={{ padding: 10, fontSize: 11, color: 'var(--text-1)', lineHeight: 1.5 }}>
-            <div style={{ color: 'var(--text-0)', marginBottom: 4, textTransform: 'uppercase', fontSize: 10 }}>
-              Methodology Note
-            </div>
-            Generated deterministically by <code className="muted">lobsim-cli report</code> (N=4,000 events, seed=42,
-            15 ms simulated wire-latency queue, ±100 lot hard risk cap). Switch to <strong>LIGHT</strong> theme for
-            paper/print tearsheet styling.
+          <div className="prose-note">
+            <div className="prose-note-head">Methodology</div>
+            Generated deterministically by <code>lobsim-cli report</code> (N=4,000 events, seed=42, 15 ms simulated
+            wire-latency queue, 20-event strategy interval, ±100 lot risk cap, TWAP target 60 lots). Switch to{' '}
+            <strong>LIGHT</strong> theme for print tearsheet styling.
           </div>
         </div>
       </section>
@@ -110,8 +120,8 @@ export function RptView({ reports, selectedIdx, onSelect, rptError, onDismissErr
           </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {activeRpt && (
-              <span className="muted">
-                SEED {activeRpt.seed} · {activeRpt.state_hash}
+              <span className="muted" title="Offline backtest report state hash (distinct from live MKT book hash)">
+                SEED {activeRpt.seed} · N=4,000 · REPORT HASH {activeRpt.state_hash}
               </span>
             )}
             <button type="button" className="btn-xs no-print" onClick={() => window.print()}>
@@ -123,21 +133,10 @@ export function RptView({ reports, selectedIdx, onSelect, rptError, onDismissErr
         <div className="panel-body" style={{ padding: 14 }}>
           {activeRpt && (
             <>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'baseline',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: 8,
-                  paddingBottom: 10,
-                  borderBottom: '1px solid var(--line-strong)',
-                  marginBottom: 10,
-                }}
-              >
+              <div className="rpt-hero">
                 <div>
                   <h1 className="rpt-title">{activeRpt.strategy}</h1>
-                  <div style={{ fontSize: 11, color: 'var(--text-1)', marginTop: 2 }}>
+                  <div className="sans-sub">
                     Simulated Event-Driven Backtest · Fee Axis: {activeRpt.fee_sweep_kind.toUpperCase()} bps ·
                     Latency Model: In-Flight Event Queue
                   </div>
@@ -237,7 +236,8 @@ export function RptView({ reports, selectedIdx, onSelect, rptError, onDismissErr
                 <div style={{ border: '1px solid var(--line)' }}>
                   <div className="panel-head">
                     <span>
-                      <span className="sec-num">05</span>{activeRpt.fee_sweep_kind === 'maker' ? 'Maker' : 'Taker'} Fee × Latency Sensitivity
+                      <span className="sec-num">05</span>
+                      {activeRpt.fee_sweep_kind === 'maker' ? 'Maker' : 'Taker'} Fee × Latency Sensitivity
                     </span>
                     <span>9 REAL RUNS</span>
                   </div>
@@ -280,10 +280,7 @@ export function RptView({ reports, selectedIdx, onSelect, rptError, onDismissErr
                         </tbody>
                       </table>
                     )}
-                    <div style={{ marginTop: 6, fontSize: 10, color: 'var(--text-1)' }}>
-                      Recomputed per cell via <code>crates/backtest</code> with <code>{activeRpt.strategy}</code> (N=4,000,
-                      seed={activeRpt.seed}). Outlined center cell is the baseline report config.
-                    </div>
+                    <div className="sans-caption">{sensitivityNote(activeRpt.strategy)}</div>
                   </div>
                 </div>
 
@@ -322,10 +319,11 @@ export function RptView({ reports, selectedIdx, onSelect, rptError, onDismissErr
                         )}
                       </tbody>
                     </table>
-                    <div style={{ marginTop: 8, fontSize: 10, color: 'var(--text-1)', lineHeight: 1.45 }}>
+                    <div className="sans-caption">
                       Orders submitted: <strong>{activeRpt.orders_submitted}</strong> · Unique orders filled:{' '}
                       <strong>{Math.round(activeRpt.fill_rate * activeRpt.orders_submitted)}</strong> · Fill rate
-                      computed per unique OrderId (capped ≤100%).
+                      counts unique OrderIds (capped ≤100%). Note: wide 95% bootstrap CIs crossing 0 indicate high
+                      single-seed sampling variance.
                     </div>
                   </div>
                 </div>
@@ -334,10 +332,10 @@ export function RptView({ reports, selectedIdx, onSelect, rptError, onDismissErr
               <div style={{ border: '1px solid var(--line)' }}>
                 <div className="panel-head">
                   <span>
-                    <span className="sec-num">07</span>Recent Fills ({activeRpt.fills.length} shown)
+                    <span className="sec-num">07</span>Recent Fills ({shownFills} of {activeRpt.fills.length} shown)
                   </span>
                 </div>
-                <div style={{ maxHeight: 210, overflowY: 'auto' }}>
+                <div style={{ maxHeight: 220, overflowY: 'auto' }}>
                   <table className="term-table">
                     <thead>
                       <tr>

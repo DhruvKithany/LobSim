@@ -19,12 +19,12 @@ interface WasmExports {
 let exportsRef: WasmExports | null = null;
 const decoder = new TextDecoder();
 
-function toSafeBigInt(val: number, label: string, min: number): bigint {
-  if (!Number.isFinite(val) || !Number.isInteger(val)) {
-    throw new Error(`${label} must be a whole integer (got ${val})`);
+function toSafeBigInt(val: number, label: string, min: number, max: number): bigint {
+  if (!Number.isFinite(val) || !Number.isSafeInteger(val)) {
+    throw new Error(`${label} must be a safe whole integer within [${min}, ${max}]`);
   }
-  if (val < min) {
-    throw new Error(`${label} must be >= ${min} (got ${val})`);
+  if (val < min || val > max) {
+    throw new Error(`${label} must be between ${min} and ${max} (got ${val})`);
   }
   return BigInt(val);
 }
@@ -51,12 +51,6 @@ async function ensureWasm(wasmUrl?: string): Promise<WasmExports> {
   return exportsRef;
 }
 
-function percentile(sorted: number[], pct: number): number {
-  if (sorted.length === 0) return 0;
-  const idx = Math.min(sorted.length - 1, Math.round((sorted.length - 1) * pct));
-  return sorted[idx];
-}
-
 self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
   try {
     const msg = e.data;
@@ -65,29 +59,38 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
     );
 
     if (msg.type === 'bench') {
-      const nMeasured = Math.max(10_000, Math.min(200_000, Math.trunc(msg.nOps)));
+      const nMeasured = Math.max(50_000, Math.min(1_000_000, Math.trunc(msg.nOps)));
+      const trials = Math.max(1, Math.min(5, Math.trunc(msg.trials)));
       const prepared = wasm.sim_bench_prepare(nMeasured);
-      const sliceSize = 1_000;
-      const sliceUsPerOp: number[] = [];
+      const trialMsgsPerSec: number[] = [];
+      const trialTotalsMs: number[] = [];
       let lastHash = 0n;
-      const tStart = performance.now();
-      for (let off = 0; off < prepared; off += sliceSize) {
-        const count = Math.min(sliceSize, prepared - off);
-        const s0 = performance.now();
-        lastHash = wasm.sim_bench_run_slice(off, count);
-        const dtMs = performance.now() - s0;
-        sliceUsPerOp.push((dtMs * 1_000) / count);
+
+      for (let t = 0; t < trials; t++) {
+        const tStart = performance.now();
+        lastHash = wasm.sim_bench_run_slice(0, prepared);
+        const totalMs = Math.max(performance.now() - tStart, 0.001);
+        trialTotalsMs.push(totalMs);
+        trialMsgsPerSec.push(prepared / (totalMs / 1_000));
+        if (t + 1 < trials) {
+          wasm.sim_bench_prepare(nMeasured);
+        }
       }
-      const totalMs = Math.max(performance.now() - tStart, 0.001);
-      sliceUsPerOp.sort((a, b) => a - b);
+
+      const sortedRates = [...trialMsgsPerSec].sort((a, b) => a - b);
+      const sortedMs = [...trialTotalsMs].sort((a, b) => a - b);
+      const midIdx = Math.floor(sortedRates.length / 2);
+      const medianMsgsPerSec = sortedRates[midIdx];
+      const medianTotalMs = sortedMs[midIdx];
       const result: BenchResult = {
-        ops: prepared,
-        sliceSize,
-        totalMs,
-        msgsPerSec: prepared / (totalMs / 1_000),
-        meanNsPerOp: (totalMs * 1_000_000) / prepared,
-        sliceP50UsPerOp: percentile(sliceUsPerOp, 0.5),
-        sliceP99UsPerOp: percentile(sliceUsPerOp, 0.99),
+        opsPerTrial: prepared,
+        trials,
+        trialMsgsPerSec,
+        medianMsgsPerSec,
+        minMsgsPerSec: sortedRates[0],
+        maxMsgsPerSec: sortedRates[sortedRates.length - 1],
+        medianTotalMs,
+        meanNsPerOp: (medianTotalMs * 1_000_000) / prepared,
         hash: `0x${lastHash.toString(16).padStart(16, '0')}`,
         userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'Web Worker',
         measuredAt: new Date().toISOString(),
@@ -101,17 +104,17 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
     let batchSteps = 0;
 
     if (msg.type === 'init') {
-      const seedBig = toSafeBigInt(Math.trunc(msg.seed), 'Seed', 1);
+      const seedBig = toSafeBigInt(Math.trunc(msg.seed), 'Seed', 1, 999_999);
       len = wasm.sim_init(seedBig, msg.stratId, msg.paramA, msg.paramB);
     } else if (msg.type === 'step') {
       batchSteps = Math.max(1, Math.trunc(msg.nSteps));
       len = wasm.sim_step(batchSteps);
     } else if (msg.type === 'submit') {
-      const pxBig = toSafeBigInt(msg.price, 'Price', 0);
-      const qtyBig = toSafeBigInt(msg.qty, 'Qty', 1);
+      const pxBig = toSafeBigInt(msg.price, 'Price', 0, 100_000);
+      const qtyBig = toSafeBigInt(msg.qty, 'Qty', 1, 10_000);
       len = wasm.sim_submit_order(msg.side, msg.orderType, pxBig, qtyBig);
     } else if (msg.type === 'cancel') {
-      const idBig = toSafeBigInt(msg.orderId, 'Order ID', 1);
+      const idBig = toSafeBigInt(msg.orderId, 'Order ID', 1, Number.MAX_SAFE_INTEGER);
       len = wasm.sim_cancel_order(idBig);
     } else if (msg.type === 'cancelAllManual') {
       len = wasm.sim_cancel_all_manual();

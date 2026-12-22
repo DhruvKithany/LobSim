@@ -27,43 +27,49 @@ export function EngView({
         </div>
 
         <section className="doc-section">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 8,
+              marginBottom: 8,
+            }}
+          >
             <h2 style={{ margin: 0 }}>
               <span className="sec-num">01</span>Live In-Browser WASM Benchmark
             </h2>
-            <button
-              type="button"
-              className="btn-active"
-              onClick={onRunBench}
-              disabled={benchRunning}
-            >
-              {benchRunning ? 'RUNNING 95,000 OPS…' : 'RUN BENCHMARK (95K OPS)'}
+            <button type="button" className="btn-active" onClick={onRunBench} disabled={benchRunning}>
+              {benchRunning ? 'RUNNING 3 × 500K OPS…' : 'RUN BENCHMARK (3 × 500K)'}
             </button>
           </div>
           <p>
-            Runs the exact same deterministic 45% passive limit / 40% cancel / 10% aggressive IOC / 5% modify workload
-            as <code>lobsim-cli bench</code> inside this browser&apos;s Web Worker using an isolated{' '}
-            <code>OrderBook</code> (5,000 warmup ops excluded, zero JSON serialization inside the timed loop, your live
-            simulation state is untouched).
+            Runs 3 independent trials of 500,000 measured operations each (25,000 warmup ops excluded per trial; 45%
+            passive limit / 40% cancel / 10% aggressive IOC / 5% modify) inside this browser&apos;s Web Worker on an
+            isolated <code>OrderBook</code> with zero JSON serialization inside the timed loop. Larger 500k-op trials
+            reduce JIT and coarse-timer variance compared with short 95k-op runs.
           </p>
 
           {benchResult ? (
             <div className="doc-grid-2">
               <div className="stat-card">
-                <div className="stat-card-lbl">Measured Browser Throughput</div>
+                <div className="stat-card-lbl">Median Browser Throughput ({benchResult.trials} trials)</div>
                 <div className="stat-card-val up">
-                  {Math.round(benchResult.msgsPerSec).toLocaleString('en-US')} msgs/s
+                  {Math.round(benchResult.medianMsgsPerSec).toLocaleString('en-US')} msgs/s
                 </div>
                 <div className="stat-card-sub">
-                  {formatQty(benchResult.ops)} ops in {benchResult.totalMs.toFixed(1)} ms
+                  Range: {Math.round(benchResult.minMsgsPerSec).toLocaleString('en-US')}–
+                  {Math.round(benchResult.maxMsgsPerSec).toLocaleString('en-US')} msgs/s (
+                  {formatQty(benchResult.opsPerTrial)} ops/trial)
                 </div>
               </div>
               <div className="stat-card">
-                <div className="stat-card-lbl">Mean Core Latency</div>
+                <div className="stat-card-lbl">Median Mean Latency</div>
                 <div className="stat-card-val">{Math.round(benchResult.meanNsPerOp)} ns/op</div>
                 <div className="stat-card-sub">
-                  1,000-op slice p50={benchResult.sliceP50UsPerOp.toFixed(2)} µs/op · p99=
-                  {benchResult.sliceP99UsPerOp.toFixed(2)} µs/op
+                  Median trial duration: {benchResult.medianTotalMs.toFixed(1)} ms · Trials:{' '}
+                  {benchResult.trialMsgsPerSec.map((v) => `${(v / 1e6).toFixed(2)}M`).join(' / ')}
                 </div>
               </div>
               <div className="stat-card">
@@ -88,10 +94,10 @@ export function EngView({
           ) : (
             <div className="stat-card" style={{ marginTop: 8 }}>
               <div className="stat-card-sub">
-                No browser benchmark measured yet in this session. Click <strong>RUN BENCHMARK (95K OPS)</strong> above
-                (or type <code>BENCH</code> in the <code>CMD /</code> bar) to measure real throughput on this machine.
-                Note: browsers coarsen <code>performance.now()</code> to ~5–100 µs for side-channel mitigation, so
-                single-order nanosecond histograms are only possible in the native CLI binary.
+                No browser benchmark measured yet in this session. Click <strong>RUN BENCHMARK (3 × 500K)</strong>{' '}
+                above (or type <code>BENCH</code> in the <code>CMD /</code> bar) to measure live throughput on this
+                machine. Browsers coarsen <code>performance.now()</code> for side-channel mitigation, so per-order
+                nanosecond histograms are only available via the offline native CLI binary.
               </div>
             </div>
           )}
@@ -102,10 +108,10 @@ export function EngView({
             <span className="sec-num">02</span>Native Offline Reference Benchmark (CLI Only)
           </h2>
           <p>
-            Measured offline on Windows x86_64 (<code>rustc 1.100.1</code>, <code>--release</code>,{' '}
-            <code>lto=&quot;fat&quot;</code>, <code>codegen-units=1</code>, <code>panic=&quot;abort&quot;</code>), NOT
-            in the browser sandbox. Expect browser WASM core throughput to be lower than native x86_64 due to sandboxed
-            bounds checks and JS-worker overhead.
+            Measured offline via local Rust CLI (<code>rustc 1.100.1</code>, <code>--release</code>,{' '}
+            <code>lto=&quot;fat&quot;</code>, <code>codegen-units=1</code>, <code>panic=&quot;abort&quot;</code>) on
+            Intel Core i9-12900H — NOT inside the browser. Native throughput varies with CPU boost/thermals across
+            runs (both historical runs shown below for transparency).
           </p>
           <table className="term-table" style={{ marginTop: 8 }}>
             <thead>
@@ -139,7 +145,7 @@ export function EngView({
                 <td className="num muted">—</td>
               </tr>
               <tr>
-                <td>Prior Reference Run (docs/)</td>
+                <td>Earlier Baseline CLI (2026-12-01)</td>
                 <td>OrderBook (Arena + Bitmap)</td>
                 <td className="num muted">10,625,329</td>
                 <td className="num muted">100 ns</td>
@@ -149,33 +155,33 @@ export function EngView({
               </tr>
             </tbody>
           </table>
-          <div className="code-block">cargo run --release -p lobsim-cli -- bench   # hash=0x592c4a48b146f694, OrderNode=56 B</div>
+          <div className="code-block">cargo run --release -p lobsim-cli -- bench   # N=95,000 measured, 5,000 warmup, OrderNode=56 B</div>
         </section>
 
         <section className="doc-section">
           <h2>
-            <span className="sec-num">03</span>Data Structures &amp; Zero-Allocation Design
+            <span className="sec-num">03</span>Data Structures &amp; Hash Semantics
           </h2>
           <ul>
             <li>
               <strong>Fixed-range price ladder + u64 bitmap:</strong> Integer ticks <code>[9,000..11,000]</code> index
-              directly into a dense <code>Vec&lt;PriceLevel&gt;</code>. Best bid/ask lookups use hardware{' '}
-              <code>leading_zeros</code> / <code>trailing_zeros</code> scans over <code>u64</code> words instead of
-              pointer-chasing tree nodes.
+              directly into a dense <code>Vec&lt;PriceLevel&gt;</code>; best bid/ask lookups use hardware{' '}
+              <code>leading_zeros</code> / <code>trailing_zeros</code> scans over <code>u64</code> words.
             </li>
             <li>
               <strong>Preallocated order arena (56 bytes/node):</strong> Orders live in a flat{' '}
-              <code>Vec&lt;OrderNode&gt;</code> addressed by <code>u32</code> handles with an intrusive doubly-linked
-              FIFO list per level — zero <code>Rc</code>, <code>RefCell</code>, raw pointers, or <code>unsafe</code>.
+              <code>Vec&lt;OrderNode&gt;</code> addressed by <code>u32</code> handles with intrusive doubly-linked FIFO
+              lists per level — zero <code>Rc</code>, <code>RefCell</code>, raw pointers, or <code>unsafe</code>.
             </li>
             <li>
               <strong>Open-addressing OrderIdMap:</strong> Power-of-two linear-probing table sized at{' '}
-              <code>2 × max_orders</code> with tombstone removal, eliminating hash-map resizes on the hot path.
+              <code>2 × max_orders</code> with tombstones so the hot path never resizes.
             </li>
             <li>
-              <strong>Integer money ABI:</strong> Matching and accounting use integer <code>Price(i64)</code>,{' '}
-              <code>Qty(u64)</code>, and <code>i128</code> cash balances; floats appear strictly in analytics/UI
-              display.
+              <strong>Two hashes — <code>book_hash</code> vs <code>state_hash</code>:</strong> The UI displays{' '}
+              <code>BOOK HASH</code> (levels + FIFO orders only, excluding <code>next_seq</code>), so zero-mutation
+              rejects (<code>FOK</code>, <code>PostOnly</code>, <code>RISK_REJECT</code>) leave <code>BOOK HASH</code>{' '}
+              unchanged. CLI replay tests still verify <code>state_hash</code> (includes monotonic <code>seq</code>).
             </li>
           </ul>
         </section>
@@ -201,17 +207,17 @@ export function EngView({
               <tr>
                 <td>Market</td>
                 <td>Sweeps opposite book immediately</td>
-                <td>Cancels remainder; rejects if book empty</td>
+                <td>Records fill VWAP as PX; rejects if empty</td>
               </tr>
               <tr>
                 <td>IOC</td>
                 <td>Fills immediately up to limit price</td>
-                <td>Cancels unfilled remainder (never rests)</td>
+                <td>Reports PARTIAL if some lots cancelled</td>
               </tr>
               <tr>
                 <td>FOK</td>
                 <td>Pre-checks crossing liquidity atomically</td>
-                <td>Rejects with zero book mutation if insufficient</td>
+                <td>Rejects with zero book mutation if short</td>
               </tr>
               <tr>
                 <td>PostOnly</td>
@@ -231,7 +237,7 @@ export function EngView({
               <tr>
                 <td>STP (cancel-newest)</td>
                 <td>Same <code>TraderId</code> would cross itself</td>
-                <td>Strategy=<code>777</code>, Manual=<code>888</code> so manual orders match strategies</td>
+                <td>Strat=<code>#777</code>, Manual=<code>#888</code>, Flow=<code>#1–#12</code></td>
               </tr>
             </tbody>
           </table>
@@ -243,9 +249,8 @@ export function EngView({
           </h2>
           <ul>
             <li>
-              <strong>Differential test:</strong> 5,000 random commands (Limit, IOC, FOK, PostOnly, Market, Cancel,
-              Modify) produce identical event streams across <code>OrderBook</code> and naive{' '}
-              <code>BTreeMap + VecDeque</code> <code>ReferenceBook</code>.
+              <strong>Differential test:</strong> 5,000 random commands produce identical event streams across{' '}
+              <code>OrderBook</code> and naive <code>BTreeMap + VecDeque</code> <code>ReferenceBook</code>.
             </li>
             <li>
               <strong>Zero-alloc proof:</strong> Counting global allocator test (
@@ -254,11 +259,11 @@ export function EngView({
             </li>
             <li>
               <strong>Binary codec &amp; fuzz smoke:</strong> <code>LOB1</code> encoder/decoder rejects truncated and
-              bad-magic frames without panicking.
+              corrupted frames safely without panicking.
             </li>
             <li>
-              <strong>Deterministic replay &amp; backtest checks:</strong> Same seed guarantees identical FNV-1a{' '}
-              <code>state_hash</code>, PnL, fills, and bounded <code>fill_rate ∈ [0, 1]</code>.
+              <strong>Backtest invariants:</strong> Same seed guarantees identical hash/PnL/fills, bounded{' '}
+              <code>fill_rate ∈ [0, 1]</code>, enforced <code>|pos| ≤ 100</code>, and 9/9 distinct sensitivity cells.
             </li>
           </ul>
         </section>
@@ -278,8 +283,7 @@ export function EngView({
               <tr>
                 <td>crates/lob</td>
                 <td>
-                  Zero-dep matching engine (<code>#![forbid(unsafe_code)]</code>), binary <code>LOB1</code> codec,
-                  differential oracle
+                  Zero-dep matching engine (<code>#![forbid(unsafe_code)]</code>), <code>LOB1</code> codec, oracle
                 </td>
               </tr>
               <tr>
@@ -338,65 +342,72 @@ export function DocView() {
 
         <section className="doc-section">
           <h2>
-            <span className="sec-num">02</span>Live Controls, Parameters &amp; Risk Limits
+            <span className="sec-num">02</span>Live Controls, Strategy Parameters &amp; Risk Limits
           </h2>
           <ul>
             <li>
-              <strong>What a STEP is:</strong> 1 step advances the synthetic order-flow stream by 1 command (New /
-              Cancel). Every 15th flow event triggers the active strategy&apos;s <code>on_tick</code> hook. Changing
-              strategy, seed, or parameters immediately re-initializes the WASM engine so the next step reflects the new
-              config.
+              <strong>Step &amp; strategy interval:</strong> 1 step advances the synthetic flow stream by 1 command.
+              Every <strong>20 flow events</strong> (~167 ms at 120 Hz flow) triggers the active strategy&apos;s{' '}
+              <code>on_tick</code> hook — aligned 1:1 with <code>BacktestConfig::default()</code>.
             </li>
             <li>
-              <strong>Avellaneda-Stoikov MM:</strong> <code>Half-Spread</code> (1–20 ticks) sets bid/ask offset around
-              the reservation price; <code>Inv Skew</code> (0–2 tk/lot) shifts the reservation price against net
-              inventory. Posts <code>PostOnly</code> quotes.
+              <strong>Avellaneda-Stoikov MM:</strong> <code>Half-Spread</code> (1–20 ticks, default <code>2</code>) and{' '}
+              <code>Inv Skew</code> (0–2 tk/lot, default <code>0.25</code>). Cancel/replaces stale resting strategy
+              quotes every requote cycle and clamps <code>PostOnly</code> quotes passively to the inside touch.
             </li>
             <li>
-              <strong>OFI Momentum:</strong> <code>OFI Thresh</code> (5–200 lots) sets the signed order-flow imbalance
-              trigger; <code>Order Qty</code> (1–50 lots) sets IOC order size.
+              <strong>OFI Momentum:</strong> <code>OFI Thresh</code> (5–200 lots, default <code>25</code>) and{' '}
+              <code>Order Qty</code> (1–50 lots, default <code>5</code>). Sends IOC orders; partial fills report{' '}
+              <code>PARTIAL</code> with filled/cancelled counts.
             </li>
             <li>
-              <strong>TWAP Execution:</strong> <code>Slice Qty</code> (1–20 lots) sets lots per child IOC slice;{' '}
-              <code>Interval</code> (50–1000 ms) sets minimum simulated time between slices toward the 100-lot target
-              (~125 ms between strategy ticks at 120 Hz flow).
+              <strong>TWAP Execution:</strong> <code>Slice Qty</code> (1–20 lots, default <code>5</code>) and{' '}
+              <code>Interval</code> (50–1000 ms, default <code>150</code>). Target position = <strong>60 lots</strong>{' '}
+              in both live WASM and backtest reports.
             </li>
             <li>
-              <strong>Hard position limit (±100 lots):</strong> Both live WASM and backtest engines enforce worst-case
-              exposure <code>pos + open_bid + q ≤ +100</code> and <code>pos - open_ask - q ≥ -100</code>. Risk-reducing
-              orders remain permitted. Breaches are logged as <code>RISK_REJECT</code> in the blotter.
+              <strong>Hard position limit (±100 lots) &amp; safe qty cap (10,000 lots):</strong> Worst-case exposure{' '}
+              <code>pos + open_bid + q ≤ +100</code> and <code>pos - open_ask - q ≥ -100</code> is enforced on both
+              strategy and manual orders. Manual inputs reject non-integers or quantities above <code>10,000</code>{' '}
+              lots (inline form error, never silently rounded by IEEE-754 floats).
             </li>
             <li>
-              <strong>Manual vs Strategy Trader IDs:</strong> Strategy orders use <code>TraderId(777)</code> and manual
-              orders submitted in <code>BOOK</code> use <code>TraderId(888)</code> so you can rest, cancel, and cross
-              against strategy liquidity without triggering self-trade prevention.
+              <strong>Owners &amp; STP:</strong> Background flow uses <code>TraderId 1–12</code>, strategies use{' '}
+              <code>#777</code>, and manual orders use <code>#888</code>. Clicking an Ask row on the ladder prefills{' '}
+              <code>SELL</code>; clicking a Bid row prefills <code>BUY</code>. The <code>BB → BUY</code> and{' '}
+              <code>BA → SELL</code> buttons explicitly set both side and price to join passively without accidentally
+              crossing.
             </li>
           </ul>
         </section>
 
         <section className="doc-section">
           <h2>
-            <span className="sec-num">03</span>Synthetic Flow &amp; Known Limitations
+            <span className="sec-num">03</span>Synthetic Flow, Fees &amp; Known Limitations
           </h2>
-          <p>
-            The default flow generator (<code>crates/flow</code>) produces Poisson arrivals (60 Hz limit / 15 Hz
-            aggressive IOC / 45 Hz cancel hazard), lognormal order sizes, Pareto tick offsets, and gentle random-walk
-            mid drift.
-          </p>
           <ul>
             <li>
-              <strong>Stale cancel filtering:</strong> Because the pre-generated flow stream is open-loop, cancels
-              referencing flow orders already filled by aggressive IOC trades or strategies are skipped via an O(1){' '}
-              <code>contains_order</code> check rather than emitting spurious <code>order not found</code> rejects.
+              <strong>Fee schedule (aligned live &amp; backtest):</strong> Maker fills earn a{' '}
+              <strong>-0.2 bps rebate</strong> (positive in Fees readout); taker fills pay{' '}
+              <strong>+0.5 bps fee</strong> (negative in Fees readout). Market orders record weighted average fill
+              price (VWAP) in the blotter rather than a placeholder limit price.
             </li>
             <li>
-              <strong>Limitations vs live markets:</strong> No intraday volatility clustering, Hawkes self-excitation,
-              hidden/iceberg liquidity, auction crosses, multi-venue routing, or cross-asset correlation.
+              <strong>Stale flow cancels &amp; wrap-around:</strong> Open-loop flow cancels referencing already-filled
+              orders are skipped via O(1) <code>contains_order</code> checks and counted in{' '}
+              <code>STALE CXL SKIP</code>. When the 10,000-event flow buffer wraps, order IDs and simulated timestamps
+              advance monotonically.
             </li>
             <li>
-              <strong>Depth &amp; percentages:</strong> The ladder displays the top 24 occupied price levels per side.
-              Level percentages divide by exact visible side quantity (<code>Σqty</code>), never{' '}
-              <code>total + 1</code>.
+              <strong>Background flow STP noise:</strong> Random synthetic flow traders (<code>1–12</code>) occasionally
+              trigger <code>SelfTradePrevented</code> against themselves. These are counted in telemetry (
+              <code>FLOW STP</code>) and hidden from the default <code>OWN</code> Events view (toggle <code>ALL</code>{' '}
+              if needed).
+            </li>
+            <li>
+              <strong>One-sided book honesty:</strong> When either side of the book is empty, <code>MID</code> and{' '}
+              <code>SPR</code> show <code>—</code> (unavailable) rather than fabricating <code>10,000.0</code> or{' '}
+              <code>SPR 0</code>.
             </li>
           </ul>
         </section>
@@ -407,24 +418,17 @@ export function DocView() {
           </h2>
           <ul>
             <li>
-              <strong>Latency queue:</strong> Strategy orders sit in an in-flight buffer until simulated market clock
-              advances past <code>submit_ts + latency_ns</code>, so varying latency shifts orders across real market
-              arrivals.
-            </li>
-            <li>
-              <strong>Fees:</strong> Maker rebate = <code>-0.2 bps</code>; taker fee = <code>+0.5 bps</code> (aligned
-              across backtest and live WASM). Each report&apos;s 3×3 sensitivity matrix sweeps the fee axis relevant to
-              that strategy (maker bps for PostOnly MM; taker bps for IOC OFI/TWAP) across <code>[1, 15, 60]</code> ms
-              latency.
+              <strong>Latency queue:</strong> Strategy orders wait in an in-flight buffer until simulated market time
+              passes <code>submit_ts + latency_ns</code>, shifting orders across real arrivals.
             </li>
             <li>
               <strong>Fill rate &amp; markout:</strong> <code>fill_rate</code> counts unique filled{' '}
-              <code>OrderId</code>s divided by submitted orders (capped ≤100%). <code>Markout +15ev</code> measures
-              quantity-weighted signed mid move 15 flow events after each fill (negative = adverse selection).
+              <code>OrderId</code>s divided by submitted orders (capped ≤100%). <code>Markout +15ev</code> is the
+              quantity-weighted signed mid move 15 flow events after each fill.
             </li>
             <li>
-              <strong>Multiple testing caveat:</strong> Evaluating multiple strategies/parameters on one seed inflates
-              apparent Sharpe; use stationary-bootstrap 95% CIs and walk-forward splits critically.
+              <strong>Multiple-testing caveat:</strong> Single-seed synthetic runs produce wide 95% stationary-bootstrap
+              CIs; treat positive Sharpes crossing zero skeptically.
             </li>
           </ul>
         </section>

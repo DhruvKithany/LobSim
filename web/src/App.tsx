@@ -18,6 +18,7 @@ import { formatNsTime, formatPrice, formatQty, formatSigned } from './utils/form
 
 type ViewId = 'MKT' | 'RPT' | 'BOOK' | 'ENG' | 'DOC';
 type BlotterTab = 'BLOTTER' | 'EVENTS';
+type EventScope = 'OWN' | 'ALL';
 
 const NAV_ITEMS: Array<{ id: ViewId; num: string }> = [
   { id: 'MKT', num: '01' },
@@ -48,6 +49,26 @@ function statusChipClass(status: string): string {
   return 'status-chip';
 }
 
+function parseStrictIntRange(raw: string, min: bigint, max: bigint, label: string): { ok: true; value: number } | { ok: false; error: string } {
+  const s = raw.trim();
+  if (!/^\d+$/.test(s)) {
+    return { ok: false, error: `${label} must be a whole non-negative integer.` };
+  }
+  const big = BigInt(s);
+  if (big < min || big > max) {
+    return {
+      ok: false,
+      error: `${label} must be between ${min.toString()} and ${max.toString()} (got ${s}).`,
+    };
+  }
+  return { ok: true, value: Number(big) };
+}
+
+function fmtBlotterPx(px: number, ordType: string): string {
+  if (px <= 0) return ordType === 'MKT' ? 'MKT' : '—';
+  return Number.isInteger(px) ? formatPrice(px, 0) : formatPrice(px, 1);
+}
+
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const saved = localStorage.getItem('lobsim_theme');
@@ -69,9 +90,16 @@ export function App() {
   const [seedInput, setSeedInput] = useState<string>('42');
   const [paramAInput, setParamAInput] = useState<string>(String(STRATEGIES[0].paramA.defaultValue));
   const [paramBInput, setParamBInput] = useState<string>(String(STRATEGIES[0].paramB.defaultValue));
+  const [paramErr, setParamErr] = useState<{ field: 'seed' | 'a' | 'b'; message: string } | null>(null);
+
   const [tapePaused, setTapePaused] = useState<boolean>(false);
+  const [frozenTrades, setFrozenTrades] = useState<SimSnapshot['trades']>([]);
   const [blotterTab, setBlotterTab] = useState<BlotterTab>('BLOTTER');
+  const [eventScope, setEventScope] = useState<EventScope>('OWN');
+
   const [workerErr, setWorkerErr] = useState<string>('');
+  const [ticketErr, setTicketErr] = useState<string>('');
+  const [ticketNote, setTicketNote] = useState<string>('');
   const [notice, setNotice] = useState<{ text: string; tone: 'up' | 'down' } | null>(null);
   const [wasmBytes, setWasmBytes] = useState<number | null>(null);
 
@@ -103,6 +131,8 @@ export function App() {
   const postInit = useCallback(
     (nextSeed: number, nextStratId: number, nextA: number, nextB: number) => {
       setRunning(false);
+      setTapePaused(false);
+      setFrozenTrades([]);
       workerRef.current?.postMessage({
         type: 'init',
         seed: nextSeed,
@@ -129,8 +159,8 @@ export function App() {
         setSnap(nextSnap);
         setWorkerErr('');
         const col: HeatmapColumn = {
-          cursor: nextSnap.cursor,
-          mid: nextSnap.mid,
+          cursor: nextSnap.total_steps,
+          mid: nextSnap.two_sided ? nextSnap.mid : null,
           bids: nextSnap.bids,
           asks: nextSnap.asks,
         };
@@ -144,9 +174,7 @@ export function App() {
           setLastBatchSteps(e.data.batchSteps);
           setHeatmapCols((prev) => [...prev.slice(-71), col]);
         } else {
-          setHeatmapCols((prev) =>
-            prev.length === 0 ? [col] : [...prev.slice(0, -1), col],
-          );
+          setHeatmapCols((prev) => (prev.length === 0 ? [col] : [...prev.slice(0, -1), col]));
           if (e.data.kind === 'submit' || e.data.kind === 'cancel' || e.data.kind === 'cancelAllManual') {
             const latest = nextSnap.blotter[0];
             if (latest) {
@@ -162,7 +190,7 @@ export function App() {
         setBenchResult(e.data.result);
         setBenchRunning(false);
         setNotice({
-          text: `Browser WASM bench: ${Math.round(e.data.result.msgsPerSec).toLocaleString('en-US')} msgs/s (${Math.round(e.data.result.meanNsPerOp)} ns/op mean)`,
+          text: `Browser WASM bench (${e.data.result.trials}×500k): ${Math.round(e.data.result.medianMsgsPerSec).toLocaleString('en-US')} msgs/s median`,
           tone: 'up',
         });
       } else if (e.data.type === 'error') {
@@ -219,7 +247,8 @@ export function App() {
     setView('ENG');
     workerRef.current?.postMessage({
       type: 'bench',
-      nOps: 95_000,
+      nOps: 500_000,
+      trials: 3,
       wasmUrl: getWasmUrl(),
     } satisfies WorkerRequest);
   }, []);
@@ -229,6 +258,7 @@ export function App() {
   }, [speed]);
 
   const sendInit = useCallback(() => {
+    setParamErr(null);
     postInit(seed, stratId, paramA, paramB);
   }, [postInit, seed, stratId, paramA, paramB]);
 
@@ -264,55 +294,77 @@ export function App() {
     setParamB(meta.paramB.defaultValue);
     setParamAInput(String(meta.paramA.defaultValue));
     setParamBInput(String(meta.paramB.defaultValue));
+    setParamErr(null);
     postInit(seed, nextId, meta.paramA.defaultValue, meta.paramB.defaultValue);
   };
 
   const commitSeed = (raw: string) => {
     setSeedInput(raw);
-    const num = Number(raw);
-    if (Number.isFinite(num) && Number.isInteger(num) && num >= 1 && num <= 999_999) {
-      setSeed(num);
-      postInit(num, stratId, paramA, paramB);
+    const parsed = parseStrictIntRange(raw, 1n, 999_999n, 'Seed');
+    if (!parsed.ok) {
+      setParamErr({ field: 'seed', message: `${parsed.error} Keeping active seed ${seed}.` });
+      return;
     }
+    setParamErr(null);
+    setSeed(parsed.value);
+    postInit(parsed.value, stratId, paramA, paramB);
   };
 
   const commitParamA = (raw: string) => {
     setParamAInput(raw);
-    const num = Number(raw);
     const meta = stratMeta.paramA;
-    if (raw.trim() !== '' && Number.isFinite(num) && num >= meta.min && num <= meta.max) {
-      setParamA(num);
-      postInit(seed, stratId, num, paramB);
+    const num = Number(raw);
+    if (raw.trim() === '' || !Number.isFinite(num) || num < meta.min || num > meta.max) {
+      setParamErr({
+        field: 'a',
+        message: `${meta.label} must be ${meta.min}–${meta.max} ${meta.unit}. Keeping active ${paramA}.`,
+      });
+      return;
     }
+    setParamErr(null);
+    setParamA(num);
+    postInit(seed, stratId, num, paramB);
   };
 
   const commitParamB = (raw: string) => {
     setParamBInput(raw);
-    const num = Number(raw);
     const meta = stratMeta.paramB;
-    if (raw.trim() !== '' && Number.isFinite(num) && num >= meta.min && num <= meta.max) {
-      setParamB(num);
-      postInit(seed, stratId, paramA, num);
+    const num = Number(raw);
+    if (raw.trim() === '' || !Number.isFinite(num) || num < meta.min || num > meta.max) {
+      setParamErr({
+        field: 'b',
+        message: `${meta.label} must be ${meta.min}–${meta.max} ${meta.unit}. Keeping active ${paramB}.`,
+      });
+      return;
     }
+    setParamErr(null);
+    setParamB(num);
+    postInit(seed, stratId, paramA, num);
   };
 
   const submitManualOrder = () => {
-    const px = Number(ordPx);
-    const qty = Number(ordQty);
-    if (!Number.isInteger(px) || (ordType !== 1 && (px < 9000 || px > 11000))) {
-      setWorkerErr('Price must be an integer tick between 9,000 and 11,000 (ignored for Market).');
+    setTicketErr('');
+    const maxQty = BigInt(snap?.max_manual_qty ?? 10_000);
+    const qtyRes = parseStrictIntRange(ordQty, 1n, maxQty, 'Qty');
+    if (!qtyRes.ok) {
+      setTicketErr(qtyRes.error);
       return;
     }
-    if (!Number.isInteger(qty) || qty < 1) {
-      setWorkerErr('Qty must be a positive integer (lots ≥ 1).');
-      return;
+    let priceVal = 0;
+    if (ordType !== 1) {
+      const pxRes = parseStrictIntRange(ordPx, 9_000n, 11_000n, 'Price');
+      if (!pxRes.ok) {
+        setTicketErr(pxRes.error);
+        return;
+      }
+      priceVal = pxRes.value;
     }
     workerRef.current?.postMessage({
       type: 'submit',
       side: ordSide,
       orderType: ordType,
-      price: ordType === 1 ? 10000 : px,
-      qty,
+      price: priceVal,
+      qty: qtyRes.value,
     } satisfies WorkerRequest);
   };
 
@@ -327,21 +379,39 @@ export function App() {
   const handleSelectPrice = (px: number, side: 0 | 1) => {
     setOrdPx(String(px));
     setOrdSide(side);
+    setTicketErr('');
+    setTicketNote(`Prefilled ${side === 0 ? 'BUY' : 'SELL'} @ ${formatPrice(px)} from ladder`);
     if (view !== 'BOOK') setView('BOOK');
+  };
+
+  const toggleTapePause = () => {
+    if (!tapePaused) {
+      setFrozenTrades(snap?.trades ?? []);
+      setTapePaused(true);
+    } else {
+      setTapePaused(false);
+    }
   };
 
   const bestBid = snap?.bids[0]?.[0] ?? 0;
   const bestAsk = snap?.asks[0]?.[0] ?? 0;
-  const spread = bestBid > 0 && bestAsk > 0 ? bestAsk - bestBid : 0;
+  const twoSided = Boolean(snap?.two_sided && bestBid > 0 && bestAsk > 0);
+  const spread = twoSided ? bestAsk - bestBid : null;
   const maxPos = snap?.max_position ?? 100;
-  const posPct = Math.min(100, Math.abs(snap?.pos ?? 0) / maxPos * 100);
+  const posPct = Math.min(100, (Math.abs(snap?.pos ?? 0) / maxPos) * 100);
   const manualOpenCount = useMemo(
     () => (snap?.open_orders ?? []).filter((o) => o.role === 'MANUAL').length,
     [snap],
   );
+  const displayedTrades = tapePaused ? frozenTrades : snap?.trades ?? [];
   const maxTradeQty = useMemo(
-    () => Math.max(1, ...(snap?.trades ?? []).map((t) => t.qty)),
-    [snap],
+    () => Math.max(1, ...displayedTrades.map((t) => t.qty)),
+    [displayedTrades],
+  );
+  const visibleEvents = useMemo(
+    () =>
+      (snap?.events ?? []).filter((ev) => (eventScope === 'ALL' ? true : ev.owner !== 'FLOW')),
+    [snap, eventScope],
   );
 
   const exportCsv = () => {
@@ -354,7 +424,7 @@ export function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `lobsim_trades_seed${snap.seed}_c${snap.cursor}.csv`;
+    a.download = `lobsim_trades_seed${snap.seed}_st${snap.total_steps}.csv`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
     setNotice({ text: `Exported ${snap.trades.length} trades to CSV.`, tone: 'up' });
@@ -362,8 +432,10 @@ export function App() {
 
   const runCommand = () => {
     const c = cmdText.trim().toUpperCase();
-    if (c === 'MKT' || c === 'RPT' || c === 'BOOK' || c === 'ENG' || c === 'DOC') setView(c);
-    else if (c === 'START') setRunning(true);
+    if (c === 'MKT' || c === 'RPT' || c === 'BOOK' || c === 'ENG' || c === 'DOC') {
+      setView(c);
+      setNotice(null);
+    } else if (c === 'START') setRunning(true);
     else if (c === 'PAUSE' || c === 'STOP') setRunning(false);
     else if (c === 'STEP') stepOnce();
     else if (c === 'RESET') sendInit();
@@ -373,6 +445,8 @@ export function App() {
   };
 
   const committedMeta = STRATEGIES[snap?.strat_id ?? stratId] ?? STRATEGIES[0];
+  const totalRejects =
+    (snap?.risk_rejects ?? 0) + (snap?.exchange_rejects ?? 0) + (snap?.stp_rejects ?? 0);
 
   return (
     <div className="terminal-shell">
@@ -386,9 +460,12 @@ export function App() {
           {view === 'RPT' ? 'REPORT' : workerErr ? 'ERR' : 'SIM'}
         </span>
         <span className="tb-meta">
-          MID <strong style={{ color: 'var(--text-0)' }}>{snap ? snap.mid.toFixed(1) : '—'}</strong>
+          MID{' '}
+          <strong style={{ color: 'var(--text-0)' }}>
+            {twoSided && snap?.mid !== null && snap?.mid !== undefined ? snap.mid.toFixed(1) : '—'}
+          </strong>
         </span>
-        <span className="tb-meta">SPR {spread}</span>
+        <span className="tb-meta">SPR {spread !== null ? spread : '—'}</span>
         <span className="tb-meta">
           POS{' '}
           <strong className={(snap?.pos ?? 0) >= 0 ? 'up' : 'down'}>
@@ -396,8 +473,10 @@ export function App() {
           </strong>
           /{maxPos}
         </span>
-        <span className="tb-meta">STEP {snap?.cursor ?? 0}</span>
-        <span className="tb-meta">HASH {snap?.state_hash ?? '0x0'}</span>
+        <span className="tb-meta">STEP {snap?.total_steps ?? 0}</span>
+        <span className="tb-meta" title="Resting book hash (levels + FIFO; unchanged on zero-mutation rejects)">
+          BOOK HASH {snap?.book_hash ?? '0x0'}
+        </span>
 
         <div className="tb-right">
           <a className="tb-link" href="https://dhruvkithany.github.io/lab/" title="Back to Lab">
@@ -435,7 +514,7 @@ export function App() {
       {workerErr && (
         <div className="alert-banner" role="alert">
           <span>
-            <strong>ERR:</strong> {workerErr}
+            <strong>WASM ERR:</strong> {workerErr}
           </span>
           <button type="button" className="btn-xs btn-danger" onClick={() => setWorkerErr('')}>
             DISMISS
@@ -503,11 +582,10 @@ export function App() {
                   </label>
                   <input
                     id="ctl-seed"
-                    type="number"
+                    type="text"
+                    inputMode="numeric"
+                    className={paramErr?.field === 'seed' ? 'input-err' : undefined}
                     value={seedInput}
-                    min={1}
-                    max={999999}
-                    step={1}
                     style={{ width: 66 }}
                     onChange={(e) => commitSeed(e.target.value)}
                   />
@@ -520,6 +598,7 @@ export function App() {
                   <input
                     id="ctl-pa"
                     type="number"
+                    className={paramErr?.field === 'a' ? 'input-err' : undefined}
                     step={stratMeta.paramA.step}
                     value={paramAInput}
                     min={stratMeta.paramA.min}
@@ -537,6 +616,7 @@ export function App() {
                   <input
                     id="ctl-pb"
                     type="number"
+                    className={paramErr?.field === 'b' ? 'input-err' : undefined}
                     step={stratMeta.paramB.step}
                     value={paramBInput}
                     min={stratMeta.paramB.min}
@@ -579,6 +659,12 @@ export function App() {
                 </div>
               </div>
 
+              {paramErr && (
+                <div className="inline-err-bar" role="alert">
+                  <span>{paramErr.message}</span>
+                </div>
+              )}
+
               <div className="mkt-grid">
                 <DepthLadder snap={snap} sectionNum="01" onSelectPrice={handleSelectPrice} />
 
@@ -588,7 +674,7 @@ export function App() {
                       <span>
                         <span className="sec-num">02</span>Price-Time Liquidity Heatmap
                       </span>
-                      <span className="muted">MID TRACE · GREEN=BID · RED=ASK</span>
+                      <span className="muted">PRICE ▲ · TIME ▶ · GREEN=BID · RED=ASK</span>
                     </div>
                     <div className="panel-body" style={{ overflow: 'hidden' }}>
                       <LiquidityHeatmap columns={heatmapCols} theme={theme} />
@@ -607,8 +693,10 @@ export function App() {
                     <div className="panel-body" style={{ overflow: 'hidden' }}>
                       <EquityChart
                         values={snap?.equity_curve ?? []}
-                        label="Live equity curve"
+                        label="Equity"
                         minSpan={25}
+                        xStartLabel={`st=${snap?.equity_cursors[0] ?? 0}`}
+                        xEndLabel={`st=${snap?.equity_cursors[snap.equity_cursors.length - 1] ?? 0}`}
                       />
                     </div>
                   </section>
@@ -618,13 +706,10 @@ export function App() {
                   <div className="panel-head">
                     <span>
                       <span className="sec-num">04</span>Time &amp; Sales
+                      {tapePaused ? ' · FROZEN' : ''}
                     </span>
                     <div style={{ display: 'flex', gap: 4 }}>
-                      <button
-                        type="button"
-                        className="btn-xs"
-                        onClick={() => setTapePaused((p) => !p)}
-                      >
+                      <button type="button" className="btn-xs" onClick={toggleTapePause}>
                         {tapePaused ? 'RESUME' : 'PAUSE'}
                       </button>
                       <button
@@ -638,37 +723,44 @@ export function App() {
                     </div>
                   </div>
                   <div className="panel-body">
-                    <table className="term-table">
-                      <thead>
-                        <tr>
-                          <th>Time</th>
-                          <th className="num">Px</th>
-                          <th className="num">Qty</th>
-                          <th>S</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(!tapePaused ? snap?.trades ?? [] : []).map((t, idx) => (
-                          <tr key={`${t.ts}-${t.px}-${idx}`}>
-                            <td className="muted">{formatNsTime(t.ts)}</td>
-                            <td className={`num ${t.side === 'B' ? 'up' : 'down'}`}>
-                              {formatPrice(t.px)}
-                            </td>
-                            <td className="num tape-row-wrap">
-                              <span
-                                className="tape-bar"
-                                style={{
-                                  width: `${Math.min(100, (t.qty / maxTradeQty) * 100).toFixed(0)}%`,
-                                  background: t.side === 'B' ? 'var(--up-tint)' : 'var(--down-tint)',
-                                }}
-                              />
-                              <span style={{ position: 'relative' }}>{formatQty(t.qty)}</span>
-                            </td>
-                            <td className={t.side === 'B' ? 'up' : 'down'}>{t.side}</td>
+                    {displayedTrades.length === 0 ? (
+                      <div className="empty-state-box">
+                        <div className="empty-state-title">No trades printed</div>
+                        <div className="empty-state-sub">Press START or STEP to match orders</div>
+                      </div>
+                    ) : (
+                      <table className="term-table">
+                        <thead>
+                          <tr>
+                            <th>Time</th>
+                            <th className="num">Px</th>
+                            <th className="num">Qty</th>
+                            <th>S</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {displayedTrades.map((t, idx) => (
+                            <tr key={`${t.ts}-${t.px}-${idx}`}>
+                              <td className="muted">{formatNsTime(t.ts)}</td>
+                              <td className={`num ${t.side === 'B' ? 'up' : 'down'}`}>
+                                {formatPrice(t.px)}
+                              </td>
+                              <td className="num tape-row-wrap">
+                                <span
+                                  className="tape-bar"
+                                  style={{
+                                    width: `${Math.min(100, (t.qty / maxTradeQty) * 100).toFixed(0)}%`,
+                                    background: t.side === 'B' ? 'var(--up-tint)' : 'var(--down-tint)',
+                                  }}
+                                />
+                                <span style={{ position: 'relative' }}>{formatQty(t.qty)}</span>
+                              </td>
+                              <td className={t.side === 'B' ? 'up' : 'down'}>{t.side}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
                   </div>
                 </section>
 
@@ -678,11 +770,11 @@ export function App() {
                       <span>
                         <span className="sec-num">05</span>Position &amp; Risk
                       </span>
-                      <span>HARD LIMIT ±{maxPos}</span>
+                      <span>LIMIT ±{maxPos}</span>
                     </div>
                     <div className="kpi-grid">
                       <div className="kpi-cell">
-                        <div className="kpi-lbl">Net Position</div>
+                        <div className="kpi-lbl">Net Pos</div>
                         <div className={`kpi-val ${(snap?.pos ?? 0) >= 0 ? 'up' : 'down'}`}>
                           {formatSigned(snap?.pos ?? 0, 0)}{' '}
                           <span className="dim" style={{ fontSize: 10 }}>
@@ -697,15 +789,15 @@ export function App() {
                         </div>
                       </div>
                       <div className="kpi-cell">
-                        <div className="kpi-lbl">Fees (Rebate +)</div>
+                        <div className="kpi-lbl">Fees (Reb +)</div>
                         <div className={`kpi-val ${(snap?.fees ?? 0) <= 0 ? 'up' : 'down'}`}>
                           {formatSigned(-(snap?.fees ?? 0))}
                         </div>
                       </div>
-                      <div className="kpi-cell">
-                        <div className="kpi-lbl">Risk Rejects</div>
-                        <div className={`kpi-val ${(snap?.risk_rejects ?? 0) > 0 ? 'down' : ''}`}>
-                          {snap?.risk_rejects ?? 0}
+                      <div className="kpi-cell" title={`Risk: ${snap?.risk_rejects ?? 0} · Exchange: ${snap?.exchange_rejects ?? 0} · STP: ${snap?.stp_rejects ?? 0}`}>
+                        <div className="kpi-lbl">Rejects (R/E/S)</div>
+                        <div className={`kpi-val ${totalRejects > 0 ? 'down' : ''}`} style={{ fontSize: 12 }}>
+                          {snap?.risk_rejects ?? 0}/{snap?.exchange_rejects ?? 0}/{snap?.stp_rejects ?? 0}
                         </div>
                       </div>
                     </div>
@@ -731,7 +823,7 @@ export function App() {
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0 }}>
                     <div className="panel-head">
                       <span>
                         <span className="sec-num">06</span>Order Blotter &amp; Engine Log
@@ -749,58 +841,105 @@ export function App() {
                           className={`btn-xs${blotterTab === 'EVENTS' ? ' btn-active' : ''}`}
                           onClick={() => setBlotterTab('EVENTS')}
                         >
-                          EVENTS ({snap?.events.length ?? 0})
+                          EVENTS ({visibleEvents.length})
                         </button>
+                        {blotterTab === 'EVENTS' && (
+                          <button
+                            type="button"
+                            className="btn-xs"
+                            onClick={() => setEventScope((s) => (s === 'OWN' ? 'ALL' : 'OWN'))}
+                            title="Toggle synthetic background flow events"
+                          >
+                            {eventScope === 'OWN' ? 'SHOW FLOW' : 'OWN ONLY'}
+                          </button>
+                        )}
                       </div>
                     </div>
                     <div className="panel-body">
                       {blotterTab === 'BLOTTER' ? (
-                        <table className="term-table">
+                        (snap?.blotter ?? []).length === 0 ? (
+                          <div className="empty-state-box">
+                            <div className="empty-state-title">No strategy or manual orders yet</div>
+                            <div className="empty-state-sub">
+                              Orders trigger every {snap?.strategy_interval ?? 20} steps or manually in BOOK
+                            </div>
+                          </div>
+                        ) : (
+                          <table className="term-table blotter-table">
+                            <thead>
+                              <tr>
+                                <th>Time</th>
+                                <th>ID</th>
+                                <th>Own</th>
+                                <th>Side</th>
+                                <th>Typ</th>
+                                <th className="num">Px</th>
+                                <th className="num">Fill/Qty</th>
+                                <th>Status</th>
+                                <th>Detail</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {(snap?.blotter ?? []).map((b) => (
+                                <tr key={b.id}>
+                                  <td className="muted">{formatNsTime(b.ts)}</td>
+                                  <td>#{b.id}</td>
+                                  <td className="muted">{b.role === 'MANUAL' ? 'MAN' : 'STR'}</td>
+                                  <td className={b.side === 'BUY' ? 'up' : b.side === 'SELL' ? 'down' : ''}>
+                                    {b.side}
+                                  </td>
+                                  <td>{b.type}</td>
+                                  <td className="num">{fmtBlotterPx(b.px, b.type)}</td>
+                                  <td className="num">
+                                    {b.qty > 0 ? `${formatQty(b.filled_qty)}/${formatQty(b.qty)}` : '—'}
+                                  </td>
+                                  <td>
+                                    <span className={statusChipClass(b.status)}>{b.status}</span>
+                                  </td>
+                                  <td className="muted detail-cell" title={b.detail}>
+                                    {b.detail}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        )
+                      ) : visibleEvents.length === 0 ? (
+                        <div className="empty-state-box">
+                          <div className="empty-state-title">No strategy or manual events</div>
+                          <div className="empty-state-sub">
+                            Background flow STP rejects ({snap?.flow_stp_rejects ?? 0}) hidden — click SHOW FLOW to inspect
+                          </div>
+                        </div>
+                      ) : (
+                        <table className="term-table blotter-table">
                           <thead>
                             <tr>
-                              <th>Time</th>
-                              <th>ID</th>
-                              <th>Role</th>
-                              <th>Side</th>
-                              <th>Type</th>
-                              <th className="num">Px</th>
-                              <th className="num">Qty</th>
-                              <th>Status</th>
-                              <th>Detail</th>
+                              <th>Seq</th>
+                              <th>Owner</th>
+                              <th>Kind</th>
+                              <th>Message</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {(snap?.blotter ?? []).map((b, i) => (
-                              <tr key={`${b.id}-${b.status}-${i}`}>
-                                <td className="muted">{formatNsTime(b.ts)}</td>
-                                <td>#{b.id}</td>
-                                <td className="muted">{b.role}</td>
-                                <td className={b.side === 'BUY' ? 'up' : b.side === 'SELL' ? 'down' : ''}>
-                                  {b.side}
-                                </td>
-                                <td>{b.type}</td>
-                                <td className="num">{b.px > 0 ? formatPrice(b.px) : '—'}</td>
-                                <td className="num">{b.qty > 0 ? formatQty(b.qty) : '—'}</td>
+                            {visibleEvents.map((ev, i) => (
+                              <tr key={`${ev.seq}-${ev.owner}-${i}`}>
+                                <td className="muted">{ev.seq || '—'}</td>
+                                <td className="muted">{ev.owner}</td>
                                 <td>
-                                  <span className={statusChipClass(b.status)}>{b.status}</span>
+                                  <span
+                                    className={`status-chip${ev.kind === 'REJECT' || ev.kind === 'RISK' || ev.kind === 'STP' ? ' is-down' : ev.kind === 'ACK' ? ' is-up' : ''}`}
+                                  >
+                                    {ev.kind}
+                                  </span>
                                 </td>
-                                <td className="muted">{b.detail}</td>
+                                <td className="muted detail-cell" title={ev.msg}>
+                                  {ev.msg}
+                                </td>
                               </tr>
                             ))}
                           </tbody>
                         </table>
-                      ) : (
-                        <div style={{ padding: '4px 8px', fontSize: 11, color: 'var(--text-1)' }}>
-                          {(snap?.events ?? []).map((ev, i) => (
-                            <div
-                              key={i}
-                              className={ev.includes('REJECT') ? 'down' : ''}
-                              style={{ borderBottom: '1px solid var(--line)', padding: '2px 0' }}
-                            >
-                              {ev}
-                            </div>
-                          ))}
-                        </div>
                       )}
                     </div>
                   </div>
@@ -810,12 +949,19 @@ export function App() {
               <footer className="telemetry-strip">
                 <span>
                   CFG: {committedMeta.code} {committedMeta.paramA.shortLabel}={snap?.param_a ?? paramA}{' '}
-                  {committedMeta.paramB.shortLabel}={snap?.param_b ?? paramB} SEED={snap?.seed ?? seed}
+                  {committedMeta.paramB.shortLabel}={snap?.param_b ?? paramB} SEED={snap?.seed ?? seed} INTV=
+                  {snap?.strategy_interval ?? 20}
                 </span>
                 <span>INIT: {initLatMs.toFixed(1)} ms</span>
                 <span>BATCH: {fmtStepTiming(lastStepMs, lastBatchSteps)}</span>
                 <span>ORD: {snap?.active_orders ?? 0}</span>
-                <span>STALE CXL SKIP: {snap?.stale_cancels_skipped ?? 0}</span>
+                <span>SEQ: {snap?.last_seq ?? 0}</span>
+                <span title="Synthetic open-loop flow cancels targeting already-filled orders">
+                  STALE SKIP: {snap?.stale_cancels_skipped ?? 0}
+                </span>
+                <span title="Background synthetic flow self-trade prevents (TraderId 1–12)">
+                  FLOW STP: {snap?.flow_stp_rejects ?? 0}
+                </span>
                 <span>
                   <button
                     type="button"
@@ -847,7 +993,7 @@ export function App() {
                   <span>
                     <span className="sec-num">01</span>Manual Order Ticket
                   </span>
-                  <span className="muted">TRADER #888</span>
+                  <span className="muted">OWNER #888</span>
                 </div>
                 <div className="ticket-form">
                   <div>
@@ -858,14 +1004,20 @@ export function App() {
                       <button
                         type="button"
                         className={`side-btn-bid${ordSide === 0 ? ' is-on' : ''}`}
-                        onClick={() => setOrdSide(0)}
+                        onClick={() => {
+                          setOrdSide(0);
+                          setTicketNote('');
+                        }}
                       >
                         BUY (BID)
                       </button>
                       <button
                         type="button"
                         className={`side-btn-ask${ordSide === 1 ? ' is-on' : ''}`}
-                        onClick={() => setOrdSide(1)}
+                        onClick={() => {
+                          setOrdSide(1);
+                          setTicketNote('');
+                        }}
                       >
                         SELL (ASK)
                       </button>
@@ -880,7 +1032,10 @@ export function App() {
                       id="bk-type"
                       value={ordType}
                       style={{ width: '100%', marginTop: 4 }}
-                      onChange={(e) => setOrdType(Number(e.target.value))}
+                      onChange={(e) => {
+                        setOrdType(Number(e.target.value));
+                        setTicketErr('');
+                      }}
                     >
                       <option value={0}>Limit (GTC)</option>
                       <option value={1}>Market</option>
@@ -897,31 +1052,43 @@ export function App() {
                       </label>
                       <input
                         id="bk-px"
-                        type="number"
-                        step={1}
-                        min={9000}
-                        max={11000}
+                        type="text"
+                        inputMode="numeric"
                         disabled={ordType === 1}
-                        value={ordPx}
+                        value={ordType === 1 ? 'MKT' : ordPx}
                         style={{ width: '100%', marginTop: 4 }}
-                        onChange={(e) => setOrdPx(e.target.value)}
+                        onChange={(e) => {
+                          setOrdPx(e.target.value);
+                          setTicketErr('');
+                          setTicketNote('');
+                        }}
                       />
                     </div>
                     <div>
                       <label className="ctrl-label" htmlFor="bk-qty">
-                        Qty (Lots)
+                        Qty (Lots ≤10,000)
                       </label>
                       <input
                         id="bk-qty"
-                        type="number"
-                        step={1}
-                        min={1}
+                        type="text"
+                        inputMode="numeric"
                         value={ordQty}
                         style={{ width: '100%', marginTop: 4 }}
-                        onChange={(e) => setOrdQty(e.target.value)}
+                        onChange={(e) => {
+                          setOrdQty(e.target.value);
+                          setTicketErr('');
+                        }}
                       />
                     </div>
                   </div>
+
+                  {ticketErr && (
+                    <div className="inline-err-box" role="alert">
+                      {ticketErr}
+                    </div>
+                  )}
+
+                  {!ticketErr && ticketNote && <div className="inline-note-box">{ticketNote}</div>}
 
                   <button
                     type="button"
@@ -929,7 +1096,7 @@ export function App() {
                     style={{ height: 30 }}
                     onClick={submitManualOrder}
                   >
-                    SUBMIT {ordSide === 0 ? 'BID' : 'ASK'} {ordQty}
+                    SUBMIT {ordSide === 0 ? 'BUY' : 'SELL'} {ordQty}
                     {ordType === 1 ? ' @ MKT' : ` @ ${ordPx}`}
                   </button>
 
@@ -937,18 +1104,34 @@ export function App() {
                     <button
                       type="button"
                       style={{ flex: 1 }}
-                      onClick={() => bestBid > 0 && setOrdPx(String(bestBid))}
+                      title="Join best bid passively (sets Side=BUY and Price=Best Bid)"
+                      onClick={() => {
+                        if (bestBid > 0) {
+                          setOrdSide(0);
+                          setOrdPx(String(bestBid));
+                          setTicketErr('');
+                          setTicketNote(`Join best bid: Side=BUY, Px=${formatPrice(bestBid)}`);
+                        }
+                      }}
                       disabled={bestBid <= 0}
                     >
-                      SET BB ({bestBid || '—'})
+                      BB → BUY ({bestBid || '—'})
                     </button>
                     <button
                       type="button"
                       style={{ flex: 1 }}
-                      onClick={() => bestAsk > 0 && setOrdPx(String(bestAsk))}
+                      title="Join best ask passively (sets Side=SELL and Price=Best Ask)"
+                      onClick={() => {
+                        if (bestAsk > 0) {
+                          setOrdSide(1);
+                          setOrdPx(String(bestAsk));
+                          setTicketErr('');
+                          setTicketNote(`Join best ask: Side=SELL, Px=${formatPrice(bestAsk)}`);
+                        }
+                      }}
                       disabled={bestAsk <= 0}
                     >
-                      SET BA ({bestAsk || '—'})
+                      BA → SELL ({bestAsk || '—'})
                     </button>
                   </div>
 
@@ -961,8 +1144,8 @@ export function App() {
                       , open +{snap?.open_bid_qty ?? 0} / -{snap?.open_ask_qty ?? 0})
                     </div>
                     <div style={{ marginTop: 4 }}>
-                      Click any ladder row to prefill price. Manual orders use TraderId 888 so crossing orders match
-                      resting strategy quotes (TraderId 777) cleanly.
+                      Exact integer validation (1–10,000 lots). Clicking Ask prefills SELL; clicking Bid prefills BUY.
+                      Manual orders (#888) match strategy quotes (#777) without STP.
                     </div>
                   </div>
                 </div>
@@ -971,7 +1154,7 @@ export function App() {
               <DepthLadder
                 snap={snap}
                 sectionNum="02"
-                title="Live Order Book (Click Px)"
+                title="Live Order Book"
                 onSelectPrice={handleSelectPrice}
               />
 
@@ -991,16 +1174,18 @@ export function App() {
                 </div>
                 <div className="panel-body">
                   {(snap?.open_orders ?? []).length === 0 ? (
-                    <div style={{ padding: 12, color: 'var(--text-2)', fontSize: 11 }}>
-                      No resting manual or strategy orders. Submit a passive Limit or PostOnly order to see it rest
-                      and cancel it here.
+                    <div className="empty-state-box">
+                      <div className="empty-state-title">No resting manual or strategy orders</div>
+                      <div className="empty-state-sub">
+                        Submit a passive Limit or PostOnly order to rest and cancel it here
+                      </div>
                     </div>
                   ) : (
                     <table className="term-table">
                       <thead>
                         <tr>
                           <th>ID</th>
-                          <th>Role</th>
+                          <th>Owner</th>
                           <th>Side</th>
                           <th className="num">Px</th>
                           <th className="num">Leaves/Orig</th>
@@ -1013,7 +1198,7 @@ export function App() {
                             <td>#{o.id}</td>
                             <td>
                               <span className={`status-chip ${o.role === 'MANUAL' ? 'is-up' : ''}`}>
-                                {o.role}
+                                {o.role === 'MANUAL' ? 'MANUAL #888' : 'STRAT #777'}
                               </span>
                             </td>
                             <td className={o.side === 'BUY' ? 'up' : 'down'}>{o.side}</td>
@@ -1043,45 +1228,58 @@ export function App() {
                   <span>
                     <span className="sec-num">04</span>Manual &amp; Strategy Blotter
                   </span>
-                  <span className="muted">HASH {snap?.state_hash ?? '0x0'}</span>
+                  <span className="muted">
+                    SEQ {snap?.last_seq ?? 0} · BOOK HASH {snap?.book_hash ?? '0x0'}
+                  </span>
                 </div>
                 <div className="panel-body">
-                  <table className="term-table">
-                    <thead>
-                      <tr>
-                        <th>Seq</th>
-                        <th>Time</th>
-                        <th>ID</th>
-                        <th>Role</th>
-                        <th>Side</th>
-                        <th>Type</th>
-                        <th className="num">Px</th>
-                        <th className="num">Qty</th>
-                        <th>Status</th>
-                        <th>Detail</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(snap?.blotter ?? []).map((b, i) => (
-                        <tr key={`${b.id}-${b.seq}-${i}`}>
-                          <td className="muted">{b.seq || '—'}</td>
-                          <td className="muted">{formatNsTime(b.ts)}</td>
-                          <td>#{b.id}</td>
-                          <td className="muted">{b.role}</td>
-                          <td className={b.side === 'BUY' ? 'up' : b.side === 'SELL' ? 'down' : ''}>
-                            {b.side}
-                          </td>
-                          <td>{b.type}</td>
-                          <td className="num">{b.px > 0 ? formatPrice(b.px) : '—'}</td>
-                          <td className="num">{b.qty > 0 ? formatQty(b.qty) : '—'}</td>
-                          <td>
-                            <span className={statusChipClass(b.status)}>{b.status}</span>
-                          </td>
-                          <td className="muted">{b.detail}</td>
+                  {(snap?.blotter ?? []).length === 0 ? (
+                    <div className="empty-state-box">
+                      <div className="empty-state-title">Blotter empty</div>
+                      <div className="empty-state-sub">Submit an order above to inspect its full lifecycle</div>
+                    </div>
+                  ) : (
+                    <table className="term-table blotter-table">
+                      <thead>
+                        <tr>
+                          <th>Seq</th>
+                          <th>Time</th>
+                          <th>ID</th>
+                          <th>Owner</th>
+                          <th>Side</th>
+                          <th>Type</th>
+                          <th className="num">Px</th>
+                          <th className="num">Fill/Qty</th>
+                          <th>Status</th>
+                          <th>Detail</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {(snap?.blotter ?? []).map((b) => (
+                          <tr key={b.id}>
+                            <td className="muted">{b.seq || '—'}</td>
+                            <td className="muted">{formatNsTime(b.ts)}</td>
+                            <td>#{b.id}</td>
+                            <td className="muted">{b.role === 'MANUAL' ? 'MAN #888' : 'STR #777'}</td>
+                            <td className={b.side === 'BUY' ? 'up' : b.side === 'SELL' ? 'down' : ''}>
+                              {b.side}
+                            </td>
+                            <td>{b.type}</td>
+                            <td className="num">{fmtBlotterPx(b.px, b.type)}</td>
+                            <td className="num">
+                              {b.qty > 0 ? `${formatQty(b.filled_qty)}/${formatQty(b.qty)}` : '—'}
+                            </td>
+                            <td>
+                              <span className={statusChipClass(b.status)}>{b.status}</span>
+                            </td>
+                            <td className="muted detail-cell" title={b.detail}>
+                              {b.detail}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
                 </div>
               </section>
             </div>

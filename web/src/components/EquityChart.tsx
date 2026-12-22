@@ -11,6 +11,8 @@ interface EquityChartProps {
   fixedMax?: number;
   forceColor?: 'up' | 'down' | 'neutral';
   unitSuffix?: string;
+  xStartLabel?: string;
+  xEndLabel?: string;
 }
 
 export function EquityChart({
@@ -23,6 +25,8 @@ export function EquityChart({
   fixedMax,
   forceColor,
   unitSuffix = '',
+  xStartLabel = 't=0',
+  xEndLabel,
 }: EquityChartProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 480, h: 160 });
@@ -46,8 +50,13 @@ export function EquityChart({
 
   if (values.length < 2) {
     return (
-      <div ref={wrapRef} className="chart-box" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-2)', fontSize: 11 }}>
-        Awaiting {label.toLowerCase()} samples — press START or STEP
+      <div
+        ref={wrapRef}
+        className="chart-box empty-state-box"
+        aria-label={label}
+      >
+        <div className="empty-state-title">No {label.toLowerCase()} samples yet</div>
+        <div className="empty-state-sub">Press START or STEP to advance simulated order flow</div>
       </div>
     );
   }
@@ -132,14 +141,7 @@ export function EquityChart({
           const y = yOf(t);
           return (
             <g key={i}>
-              <line
-                x1={padL}
-                y1={y}
-                x2={padL + plotW}
-                y2={y}
-                stroke="var(--line)"
-                strokeWidth="1"
-              />
+              <line x1={padL} y1={y} x2={padL + plotW} y2={y} stroke="var(--line)" strokeWidth="1" />
               <text
                 x={padL + plotW + 6}
                 y={y + 3}
@@ -177,7 +179,7 @@ export function EquityChart({
         <polyline fill="none" stroke={color} strokeWidth="1.5" points={pts} />
 
         <text x={padL} y={size.h - 5} fill="var(--text-2)" fontSize="9" fontFamily="var(--font-mono)">
-          t=0
+          {xStartLabel}
         </text>
         <text
           x={padL + plotW}
@@ -187,19 +189,12 @@ export function EquityChart({
           fontSize="9"
           fontFamily="var(--font-mono)"
         >
-          n={values.length}
+          {xEndLabel ?? `n=${values.length}`}
         </text>
 
         {hoverIdx !== null && hVal !== null && (
           <g>
-            <line
-              x1={hX}
-              y1={padT}
-              x2={hX}
-              y2={padT + plotH}
-              stroke="var(--line-strong)"
-              strokeWidth="1"
-            />
+            <line x1={hX} y1={padT} x2={hX} y2={padT + plotH} stroke="var(--line-strong)" strokeWidth="1" />
             <circle cx={hX} cy={hY} r="3" fill={color} stroke="var(--bg-0)" strokeWidth="1" />
           </g>
         )}

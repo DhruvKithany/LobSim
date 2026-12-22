@@ -18,6 +18,15 @@ export const OpenOrderSchema = z.object({
 
 export type OpenOrder = z.infer<typeof OpenOrderSchema>;
 
+export const EventRowSchema = z.object({
+  seq: z.number(),
+  owner: z.enum(['MANUAL', 'STRAT', 'FLOW']),
+  kind: z.enum(['ACK', 'CXL', 'REJECT', 'RISK', 'STP']),
+  msg: z.string(),
+});
+
+export type EventRow = z.infer<typeof EventRowSchema>;
+
 export const BlotterEntrySchema = z.object({
   seq: z.number(),
   ts: z.number(),
@@ -26,6 +35,7 @@ export const BlotterEntrySchema = z.object({
   type: z.string(),
   px: z.number(),
   qty: z.number(),
+  filled_qty: z.number(),
   role: z.enum(['MANUAL', 'STRAT']),
   status: z.enum(['RESTING', 'PARTIAL', 'FILLED', 'CANCELLED', 'REJECT', 'RISK_REJECT']),
   detail: z.string(),
@@ -35,16 +45,29 @@ export type BlotterEntry = z.infer<typeof BlotterEntrySchema>;
 
 export const SimSnapshotSchema = z.object({
   cursor: z.number(),
+  total_steps: z.number(),
+  last_seq: z.number(),
   active_orders: z.number(),
   state_hash: z.string(),
-  mid: z.number(),
+  book_hash: z.string(),
+  mid: z.number().nullable(),
+  two_sided: z.boolean(),
   pos: z.number(),
   max_position: z.number(),
+  max_manual_qty: z.number(),
+  strategy_interval: z.number(),
+  twap_target: z.number(),
+  maker_fee_bps: z.number(),
+  taker_fee_bps: z.number(),
   open_bid_qty: z.number(),
   open_ask_qty: z.number(),
   equity: z.number(),
   fees: z.number(),
   risk_rejects: z.number(),
+  exchange_rejects: z.number(),
+  stp_rejects: z.number(),
+  flow_stp_rejects: z.number(),
+  flow_other_rejects: z.number(),
   stale_cancels_skipped: z.number(),
   bid_levels_total: z.number(),
   ask_levels_total: z.number(),
@@ -58,7 +81,8 @@ export const SimSnapshotSchema = z.object({
   asks: z.array(z.tuple([z.number(), z.number()])),
   trades: z.array(TradeSchema),
   equity_curve: z.array(z.number()),
-  events: z.array(z.string()),
+  equity_cursors: z.array(z.number()),
+  events: z.array(EventRowSchema),
   open_orders: z.array(OpenOrderSchema),
   blotter: z.array(BlotterEntrySchema),
 });
@@ -109,13 +133,14 @@ export const BacktestReportSchema = z.object({
 export type BacktestReport = z.infer<typeof BacktestReportSchema>;
 
 export interface BenchResult {
-  ops: number;
-  sliceSize: number;
-  totalMs: number;
-  msgsPerSec: number;
+  opsPerTrial: number;
+  trials: number;
+  trialMsgsPerSec: number[];
+  medianMsgsPerSec: number;
+  minMsgsPerSec: number;
+  maxMsgsPerSec: number;
+  medianTotalMs: number;
   meanNsPerOp: number;
-  sliceP50UsPerOp: number;
-  sliceP99UsPerOp: number;
   hash: string;
   userAgent: string;
   measuredAt: string;
@@ -146,7 +171,7 @@ export const STRATEGIES: StrategyMeta[] = [
     id: 0,
     code: 'AS-MM',
     name: 'Avellaneda-Stoikov MM',
-    summary: 'Posts PostOnly bid/ask quotes around inventory-skewed reservation price.',
+    summary: 'Cancel/replaces PostOnly bid/ask quotes around inventory-skewed reservation price.',
     paramA: {
       label: 'Half-Spread',
       shortLabel: 'HSPR',
@@ -198,7 +223,7 @@ export const STRATEGIES: StrategyMeta[] = [
     id: 2,
     code: 'TWAP',
     name: 'TWAP Execution',
-    summary: 'Accumulates 100-lot target via scheduled IOC slices at fixed intervals.',
+    summary: 'Accumulates 60-lot target via scheduled IOC slices at fixed intervals.',
     paramA: {
       label: 'Slice Qty',
       shortLabel: 'SLICE',
@@ -217,14 +242,14 @@ export const STRATEGIES: StrategyMeta[] = [
       max: 1000,
       step: 50,
       defaultValue: 150,
-      desc: 'Simulated time interval between child IOC slices (50–1000 ms; ~125 ms per strategy tick).',
+      desc: 'Simulated time interval between child IOC slices (50–1000 ms; ~167 ms per strategy tick).',
     },
   },
 ];
 
 export interface HeatmapColumn {
   cursor: number;
-  mid: number;
+  mid: number | null;
   bids: Array<[number, number]>;
   asks: Array<[number, number]>;
 }
@@ -235,7 +260,7 @@ export type WorkerRequest =
   | { type: 'submit'; side: 0 | 1; orderType: number; price: number; qty: number }
   | { type: 'cancel'; orderId: number }
   | { type: 'cancelAllManual' }
-  | { type: 'bench'; nOps: number; wasmUrl?: string };
+  | { type: 'bench'; nOps: number; trials: number; wasmUrl?: string };
 
 export type WorkerResponse =
   | {
